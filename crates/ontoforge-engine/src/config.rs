@@ -1,12 +1,15 @@
 //! `ontoforge-server.toml`: Trino connection, service identities, engine profiles
-//! (D-06..D-10), the edit store (`[store]`) and authentication (`[auth]`).
+//! (D-06..D-10), the edit store (`[store]`), authentication (`[auth]`) and
+//! passive console registration (`[console]`) and session policy (`[browser_session_policy]`).
 //!
 //! Secrets are never written into the file: an identity names an environment variable
 //! (`*_env`) or a file (`*_file`) that holds the value. The same holds for the edit
 //! store's PostgreSQL connection string (`url_env` / `url_file`).
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::ops::Range;
+use std::path::{Component, Path};
 use std::time::Duration;
 
 use camino::Utf8Path;
@@ -16,7 +19,7 @@ use ontoforge_schema::ir::{AttrType, ProfileName};
 use ontoforge_schema::loader::{MAX_FILE_BYTES, ReadFailure, read_limited};
 use reqwest::Url;
 use secrecy::SecretString;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use toml::de::{DeTable, DeValue};
 
 use crate::trino::l2_health::L2AclConfig;
@@ -28,6 +31,12 @@ use crate::{
 
 /// Largest accepted secret file.
 const MAX_SECRET_FILE_BYTES: u64 = 64 * 1024;
+/// Largest accepted console file reference (not file contents), in bytes.
+const MAX_CONSOLE_FILE_REF_BYTES: usize = 4096;
+/// Maximum number of exact IP approvals for one console discovery policy.
+pub const MAX_CONSOLE_DISCOVERY_ALLOWED_IPS: usize = 64;
+const MAX_CONSOLE_TOKEN_ALLOWED_IPS: usize = 64;
+const MAX_CONSOLE_JWKS_ALLOWED_IPS: usize = 64;
 
 /// The parsed server configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -49,6 +58,305 @@ pub struct ServerConfig {
     /// Outbound Action event delivery by a trusted worker process.
     #[serde(default)]
     pub webhook: Option<WebhookWorkerConfig>,
+    /// Passive deployment references; parsing never reads snapshot key files.
+    #[serde(default)]
+    pub browser_session_keys: Option<BrowserSessionKeysConfig>,
+    /// Passive session bounds and epoch; checked when assembled by storage.
+    #[serde(default)]
+    pub browser_session_policy: Option<BrowserSessionPolicyConfig>,
+    /// Passive trusted Origin and dedicated CSRF key reference; no route activation.
+    #[serde(default)]
+    pub browser_request_proof: Option<BrowserRequestProofConfig>,
+    /// Passive OIDC console registration; parsing never resolves the secret.
+    #[serde(default, deserialize_with = "deserialize_console")]
+    pub console: Option<ConsoleConfig>,
+}
+
+/// Explicit `[browser_session_policy]` values; no defaults or activation.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserSessionPolicyConfig {
+    /// Stable deployment epoch; change it to reject existing sessions.
+    pub epoch: String,
+    /// Sliding idle upper bound in seconds.
+    pub idle_seconds: i64,
+    /// Absolute lifetime upper bound for newly issued sessions, in seconds.
+    pub absolute_seconds: i64,
+}
+
+/// The `[console]` registration. `issuer` selects an existing `[[auth.oidc]]`.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConsoleConfig {
+    pub issuer: String,
+    pub client_id: String,
+    pub client_secret_env: Option<String>,
+    pub client_secret_file: Option<String>,
+    #[serde(default)]
+    pub extra_endpoint_origins: Vec<String>,
+    /// Exact IP approvals for discovery of this registration's issuer only.
+    #[serde(default, deserialize_with = "deserialize_discovery_allowed_ips")]
+    pub discovery_allowed_ips: Vec<IpAddr>,
+    /// Exclusive PEM roots for discovery HTTPS only; relative to the config directory.
+    /// Parsing never reads this file. Omission uses platform trust for discovery.
+    pub discovery_ca_file: Option<String>,
+    /// Independent passive trust settings for the console token endpoint.
+    pub token_transport: Option<ConsoleTokenTransportConfig>,
+    /// Independent passive trust settings for the selected registration's JWKS URL.
+    pub jwks_transport: Option<ConsoleJwksTransportConfig>,
+    /// Optional explicit pending-login bounds; absence preserves the legacy
+    /// discovery-only path. Presence alone does not activate login.
+    pub pending_login: Option<ConsolePendingLoginConfig>,
+    #[serde(default)]
+    pub attest_unadvertised_s256: bool,
+    #[serde(default)]
+    pub client_auth_method: ConsoleClientAuthMethod,
+}
+
+/// The passive `[console.pending_login]` registration. All three fields are
+/// required when the table is present; semantic bounds are enforced by the
+/// pending-login component at assembly, not here.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConsolePendingLoginConfig {
+    /// Pending-login attempt time-to-live, in seconds.
+    pub ttl_seconds: u64,
+    /// Maximum simultaneous pending login attempts.
+    pub capacity: usize,
+    /// Exact local paths the post-login redirect may target.
+    pub return_paths: Vec<String>,
+}
+
+impl std::fmt::Debug for ConsolePendingLoginConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ConsolePendingLoginConfig([redacted])")
+    }
+}
+
+impl ConsoleConfig {
+    /// Checks the discovery CA reference shape, including on a caller-built DTO.
+    /// Does not inspect the file system.
+    pub fn has_valid_discovery_ca_file_ref(&self) -> bool {
+        self.discovery_ca_file
+            .as_deref()
+            .is_none_or(valid_console_ca_file_ref)
+    }
+
+    /// Checks the one required client secret reference, without resolving it.
+    pub fn has_valid_client_secret_ref(&self) -> bool {
+        self.client_secret_ref_error().is_none()
+    }
+
+    fn client_secret_ref_error(&self) -> Option<(&'static str, Option<&'static str>)> {
+        Some(match (&self.client_secret_env, &self.client_secret_file) {
+            (Some(name), None) if is_env_name(name) => return None,
+            (Some(_), None) => (
+                "`console.client_secret_env` must be an environment variable name",
+                Some("client_secret_env"),
+            ),
+            (None, Some(file))
+                if file.len() <= MAX_CONSOLE_FILE_REF_BYTES
+                    && !file.trim().is_empty()
+                    && !file.chars().any(char::is_control) =>
+            {
+                return None;
+            }
+            (None, Some(_)) => (
+                "`console.client_secret_file` must be nonblank, at most 4096 bytes, and contain no control characters",
+                Some("client_secret_file"),
+            ),
+            _ => (
+                "[console] requires exactly one of `client_secret_env` and `client_secret_file`",
+                None,
+            ),
+        })
+    }
+}
+
+impl std::fmt::Debug for ConsoleConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ConsoleConfig([redacted])")
+    }
+}
+
+/// The passive `[console.token_transport]` registration. Auth checks the origin.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConsoleTokenTransportConfig {
+    /// One explicit HTTPS origin, not an endpoint URL.
+    pub origin: String,
+    /// One to 64 exact IP literals.
+    pub allowed_ips: Vec<IpAddr>,
+    /// Exclusive PEM roots for token HTTPS only, relative to the config
+    /// directory if not absolute. Omission selects platform trust.
+    /// Parsing never reads this file.
+    pub ca_file: Option<String>,
+}
+
+impl ConsoleTokenTransportConfig {
+    /// Checks the IP count and CA reference shape, including on a caller-built
+    /// DTO. Does not validate the origin or inspect the file system.
+    pub fn has_valid_shape(&self) -> bool {
+        (1..=MAX_CONSOLE_TOKEN_ALLOWED_IPS).contains(&self.allowed_ips.len())
+            && self
+                .ca_file
+                .as_deref()
+                .is_none_or(valid_console_ca_file_ref)
+    }
+}
+
+impl std::fmt::Debug for ConsoleTokenTransportConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ConsoleTokenTransportConfig([redacted])")
+    }
+}
+
+/// The optional `[console.jwks_transport]` table; absence disables Console JWKS.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConsoleJwksTransportConfig {
+    /// One to 64 exact IP literals for the configured JWKS URL.
+    pub allowed_ips: Vec<IpAddr>,
+    /// Exclusive PEM roots for JWKS HTTPS only, relative to the config
+    /// directory if not absolute. Omission selects platform trust.
+    /// Parsing never reads this file.
+    pub ca_file: Option<String>,
+}
+
+impl ConsoleJwksTransportConfig {
+    /// Checks the IP count and CA reference shape without inspecting the file system.
+    pub fn has_valid_shape(&self) -> bool {
+        (1..=MAX_CONSOLE_JWKS_ALLOWED_IPS).contains(&self.allowed_ips.len())
+            && self
+                .ca_file
+                .as_deref()
+                .is_none_or(valid_console_ca_file_ref)
+    }
+}
+
+impl std::fmt::Debug for ConsoleJwksTransportConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ConsoleJwksTransportConfig([redacted])")
+    }
+}
+
+fn valid_console_ca_file_ref(file: &str) -> bool {
+    let path = Path::new(file);
+    file.len() <= MAX_CONSOLE_FILE_REF_BYTES
+        && !file.trim().is_empty()
+        && !file.chars().any(char::is_control)
+        // Windows paths with only a drive or only a root can replace
+        // the base directory in join without being absolute.
+        && (path.is_absolute()
+            || !matches!(
+                path.components().next(),
+                Some(Component::Prefix(_) | Component::RootDir)
+            ))
+}
+
+fn deserialize_discovery_allowed_ips<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<IpAddr>, D::Error> {
+    match Vec::<IpAddr>::deserialize(deserializer) {
+        Ok(ips) if ips.len() <= MAX_CONSOLE_DISCOVERY_ALLOWED_IPS => Ok(ips),
+        _ => Err(serde::de::Error::custom(
+            "invalid console discovery IP approvals",
+        )),
+    }
+}
+
+/// The configured client authentication method.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ConsoleClientAuthMethod {
+    #[default]
+    Basic,
+    Post,
+}
+
+impl<'de> Deserialize<'de> for ConsoleClientAuthMethod {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match String::deserialize(deserializer)?.as_str() {
+            "client_secret_basic" => Ok(Self::Basic),
+            "client_secret_post" => Ok(Self::Post),
+            _ => Err(serde::de::Error::custom(
+                "invalid console client auth method",
+            )),
+        }
+    }
+}
+
+fn deserialize_console<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<ConsoleConfig>, D::Error> {
+    use serde::de::{Error, MapAccess, Visitor, value::MapAccessDeserializer};
+
+    struct ConsoleTable;
+    impl<'de> Visitor<'de> for ConsoleTable {
+        type Value = ConsoleConfig;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a console table")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+            ConsoleConfig::deserialize(MapAccessDeserializer::new(map))
+        }
+    }
+
+    // Require a table without coercing TOML field types. Discard errors that could
+    // contain an operator-supplied key or value, only for this server field.
+    deserializer
+        .deserialize_map(ConsoleTable)
+        .map(Some)
+        .map_err(|_| D::Error::custom("invalid [console] configuration"))
+}
+
+/// Trusted request-proof references, explicitly assembled by the auth consumer.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserRequestProofConfig {
+    pub origin: String,
+    pub csrf_key_file: String,
+}
+
+impl std::fmt::Debug for BrowserRequestProofConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BrowserRequestProofConfig([redacted])")
+    }
+}
+
+/// Trusted snapshot key references, explicitly assembled by the auth consumer.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserSessionKeysConfig {
+    #[serde(default)]
+    pub active_key_id: Option<String>,
+    #[serde(default)]
+    pub files: Vec<SnapshotKeyFileConfig>,
+}
+
+/// One operator-provisioned raw key file reference.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotKeyFileConfig {
+    pub id: String,
+    pub file: String,
+}
+
+impl std::fmt::Debug for BrowserSessionKeysConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BrowserSessionKeysConfig")
+            .field("has_active_key", &self.active_key_id.is_some())
+            .field("file_count", &self.files.len())
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for SnapshotKeyFileConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SnapshotKeyFileConfig")
+            .finish_non_exhaustive()
+    }
 }
 
 /// The `[webhook]` section used by `ontoforge webhook-worker`.
@@ -591,6 +899,9 @@ impl<'a> Checker<'a> {
         if let Some(auth) = &cfg.auth {
             self.check_auth(auth, &mut errors);
         }
+        if let Some(console) = &cfg.console {
+            self.check_console(console, &mut errors);
+        }
         if let Some(webhook) = &cfg.webhook {
             self.check_webhook(webhook, &mut errors);
         }
@@ -606,6 +917,36 @@ impl<'a> Checker<'a> {
             }
         }
         errors
+    }
+
+    fn check_console(&self, console: &ConsoleConfig, errors: &mut Vec<ConfigError>) {
+        if !console.has_valid_discovery_ca_file_ref() {
+            errors.push(
+                ConfigError::new("invalid `console.discovery_ca_file` reference")
+                    .at(self.key_span(&["console", "discovery_ca_file"])),
+            );
+        }
+        if let Some(transport) = &console.token_transport
+            && !transport.has_valid_shape()
+        {
+            errors.push(
+                ConfigError::new("invalid [console.token_transport] configuration")
+                    .at(self.key_span(&["console", "token_transport"])),
+            );
+        }
+        if let Some(transport) = &console.jwks_transport
+            && !transport.has_valid_shape()
+        {
+            errors.push(
+                ConfigError::new("invalid [console.jwks_transport] configuration")
+                    .at(self.key_span(&["console", "jwks_transport"])),
+            );
+        }
+        if let Some((message, key)) = console.client_secret_ref_error() {
+            errors.push(
+                ConfigError::new(message).at(key.and_then(|k| self.key_span(&["console", k]))),
+            );
+        }
     }
 
     fn check_webhook(&self, webhook: &WebhookWorkerConfig, errors: &mut Vec<ConfigError>) {
