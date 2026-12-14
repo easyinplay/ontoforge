@@ -4,8 +4,8 @@ milestone: v2.0
 milestone_name: Admin Console
 status: in_progress
 stopped_at: context exhaustion at 75% (2026-11-27)
-last_updated: "2026-11-30T00:00:00.000Z"
-state_head: 9cbaaf80cf3381dfeac86fc629d2a8caf97e8d65
+last_updated: "2026-12-14T09:16:23.105Z"
+state_head: f7a18085603b793c3838ba153ac7e0780dcb3b2f
 progress:
   total_phases: 10
   completed_phases: 0
@@ -81,31 +81,32 @@ Resume file: `.planning/phases/13-admin-console-contract/progress.md`
 
 ## Quick Tasks Completed
 
-| ID | Task | Date | Commit |
-| --- | --- | --- | --- |
-| 261117-pia | B3j02 pure CSRF; scoped evidence in phase verification | 2026-11-17 | none |
-| 261127-wic | Phase 13 unrouted Console login response composer (decision A); reviewer-approved, lead rerun green | 2026-11-30 | none |
-| 261130-gxf | Phase 13 activation gate scoping map (15 prerequisites, 5 slices); owner decision points enumerated | 2026-11-30 | none |
-| 261130-hmp | P-00 target-state matrix locked (M/N/E/D/X/L rows); owner decisions incorporated via independent review | 2026-11-30 | none |
-| 261130-il7 | P-04 response-contract lock: binding cookie `__Host-of_login`, §1.4 three codes, fixture E-table mapping; reviewer approved | 2026-11-30 | none |
-| 261130-kfj | P-02 production handler skeleton (unwired): extraction, E-table mapping, error= denial path, InvalidReturn split; reviewer approved | 2026-11-30 | none |
-| 261130-kfj-p01 | P-01 production deferred secret resolution: ConsoleSecretReference module, canary counting evidence, fixture adoption; reviewer approved | 2026-11-30 | none |
-| 261201-dws | P-06 coherent-read adjudication: single-transaction decision seam shape owner-approved; CR-1..CR-8 citable by P-05 | 2026-12-01 | none |
-| 261201-phq | P-06 task1 decision seam storage: migration 0008, session_decision coherent read, restore refactor; reviewer approved | 2026-12-02 | none |
-| 261202-l5t | P-06 task2 coherence race harness: CR-2/CR-3/CR-6 driven interleavings both backends; reviewer approved; P-06 closed | 2026-12-02 | none |
-| 261202-u6w | P-05 slice1 cookie auth composition core: session_decision wiring, AUTH_AMBIGUOUS, disabled enforcement, owner-locked MCP gate; reviewer approved | 2026-12-02 | none |
-| 261202-u6w-b3i02 | B3i02 root cause CONVICTED: AdGuard WFP driver DPI-intercepting loopback HTTP; owner exited AdGuard, listeners green | 2026-12-03 | none |
-| 261203-hby | P-03 ACTIVATION PIVOT: login/callback routes registered, full listener evidence matrix green, E-03 flip done; reviewer approved | 2026-12-03 | none |
-| 261204-pvf | P-05 HTTP session evidence: real-listener SQLite S-15/S-21..S-24 green; S-25 left pending | 2026-12-04 | none |
-| 261204-u1i | D-01.2 atomic login issuance: 403-disabled + no-cookie + zero-row evidence; git deviation rolled back per owner | 2026-12-04 | none |
-| 261205-v45 | P-07 mutation proof enforcement: scope-first ordering, 403 CSRF_MISMATCH before body; reviewer approved | 2026-12-05 | none |
-| 261206-g1b | P-08 sensitive cache-control finalizer: singleton no-store on auth namespace + cookie-presenting rejections | 2026-12-06 | none |
-| 261206-n21 | P-09 session introspection + CSRF delivery: cookie-only dispatch, 3-key JSON, no-store | 2026-12-06 | none |
-| 261206-qqh | MCP admission fixture correction: single invalid bearer now 401; full server lib+tests green | 2026-12-06 | none |
-| 261206-u8p | P-10 guarded logout: POST /api/auth/logout, proof gate, terminal revoke 204, restart-durable 401 | 2026-12-06 | none |
-| 261206-ui8 | P-11 SQLite rotation overlap sub-slice only: overlap decrypt-read, retire fail-closed, rollback control | 2026-12-06 | none |
-| 261206-v1y | P-12b retention scheduler: host-owned purge loop, bounded batches, clean shutdown; SQLite+PG storage evidence | 2026-12-06 | none |
-| 261207-w5b | OpenAPI snapshot license drift repaired via existing export path; ontoforge-api green | 2026-12-07 | none |
+| # | Description | Date | Commit | Status | Directory |
+| --- | ------------- | ------ | -------- | -------- | ----------- |
+| 261117-pia | B3j02 pure CSRF; scoped evidence in phase verification | 2026-11-17 | none | — | — |
+| 261127-wic | Phase 13 unrouted Console login response composer (decision A); reviewer-approved, lead rerun green | 2026-11-30 | none | — | — |
+| 261130-gxf | Phase 13 activation gate scoping map (15 prerequisites, 5 slices); owner decision points enumerated | 2026-11-30 | none | — | — |
+| 261130-hmp | P-00 target-state matrix locked (M/N/E/D/X/L rows); owner decisions incorporated via independent review | 2026-11-30 | none | — | — |
+| 261130-il7 | P-04 response-contract lock: binding cookie `__Host-of_login`, §1.4 three codes, fixture E-table mapping; reviewer approved | 2026-11-30 | none | — | — |
+| 261130-kfj | P-02 production handler skeleton (unwired): extraction, E-table mapping, error= denial path, InvalidReturn split; reviewer approved | 2026-11-30 | none | — | — |
+| 261130-kfj-p01 | P-01 production deferred secret resolution: ConsoleSecretReference module, canary counting evidence, fixture adoption; reviewer approved | 2026-11-30 | none | — | — |
+| 261201-dws | P-06 coherent-read adjudication: single-transaction decision seam shape owner-approved; CR-1..CR-8 citable by P-05 | 2026-12-01 | none | — | — |
+| 261201-phq | P-06 task1 decision seam storage: migration 0008, session_decision coherent read, restore refactor; reviewer approved | 2026-12-02 | none | — | — |
+| 261202-l5t | P-06 task2 coherence race harness: CR-2/CR-3/CR-6 driven interleavings both backends; reviewer approved; P-06 closed | 2026-12-02 | none | — | — |
+| 261202-u6w | P-05 slice1 cookie auth composition core: session_decision wiring, AUTH_AMBIGUOUS, disabled enforcement, owner-locked MCP gate; reviewer approved | 2026-12-02 | none | — | — |
+| 261202-u6w-b3i02 | B3i02 root cause CONVICTED: AdGuard WFP driver DPI-intercepting loopback HTTP; owner exited AdGuard, listeners green | 2026-12-03 | none | — | — |
+| 261203-hby | P-03 ACTIVATION PIVOT: login/callback routes registered, full listener evidence matrix green, E-03 flip done; reviewer approved | 2026-12-03 | none | — | — |
+| 261204-pvf | P-05 HTTP session evidence: real-listener SQLite S-15/S-21..S-24 green; S-25 left pending | 2026-12-04 | none | — | — |
+| 261204-u1i | D-01.2 atomic login issuance: 403-disabled + no-cookie + zero-row evidence; git deviation rolled back per owner | 2026-12-04 | none | — | — |
+| 261205-v45 | P-07 mutation proof enforcement: scope-first ordering, 403 CSRF_MISMATCH before body; reviewer approved | 2026-12-05 | none | — | — |
+| 261206-g1b | P-08 sensitive cache-control finalizer: singleton no-store on auth namespace + cookie-presenting rejections | 2026-12-06 | none | — | — |
+| 261206-n21 | P-09 session introspection + CSRF delivery: cookie-only dispatch, 3-key JSON, no-store | 2026-12-06 | none | — | — |
+| 261206-qqh | MCP admission fixture correction: single invalid bearer now 401; full server lib+tests green | 2026-12-06 | none | — | — |
+| 261206-u8p | P-10 guarded logout: POST /api/auth/logout, proof gate, terminal revoke 204, restart-durable 401 | 2026-12-06 | none | — | — |
+| 261206-ui8 | P-11 SQLite rotation overlap sub-slice only: overlap decrypt-read, retire fail-closed, rollback control | 2026-12-06 | none | — | — |
+| 261206-v1y | P-12b retention scheduler: host-owned purge loop, bounded batches, clean shutdown; SQLite+PG storage evidence | 2026-12-06 | none | — | — |
+| 261207-w5b | OpenAPI snapshot license drift repaired via existing export path; ontoforge-api green | 2026-12-07 | none | — | — |
+| 261212-un3 | Phase 13 browser session surface landed: 14 layered commits, CSRF guard, CI evidence job first-run green, migration rollback drill; merged PR #17 | 2026-12-14 | f7a18085 | complete | [261212-un3-phase-13-gitignore-csrf-console-ci-job-c](./quick/261212-un3-phase-13-gitignore-csrf-console-ci-job-c/) |
 
 Latest uncommitted quick completion uses the current pointer and SUMMARY above;
 registry-appender commit-attribution limitation is recorded in B3j03 verification.
