@@ -8,15 +8,54 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use camino::Utf8Path;
 use ontoforge_auth::authn::Authenticator;
 use ontoforge_auth::authn::dev::{DevKey, DevMode, DevVerifier};
+use ontoforge_auth::console_discovery::{DiscoveryProvider, policy_from_server_config};
+use ontoforge_auth::session_keyring_file::load_snapshot_keyring;
+use ontoforge_auth::session_request_proof_file::load_request_proof_policy;
 use ontoforge_engine::config::{AuthConfig, build_trino_engines};
 use ontoforge_engine::printer::l2::McpDefaults;
 use ontoforge_engine::sqlite::SqliteEngine;
 use ontoforge_engine::{AnyEngine, Engine};
 use ontoforge_server::ServerHost;
+use ontoforge_server::console_login::{ConsoleLoginAssembly, ConsoleLoginRuntime};
+use ontoforge_server::console_login_secret::ConsoleSecretInputs;
+use ontoforge_storage::browser_sessions::BrowserSessionPolicy;
 use ontoforge_storage::store::EditStore;
 
 use crate::cli::ServeArgs;
 use crate::reload::load_server;
+
+/// Printed once, before serving, when a host carries browser-session
+/// configuration but its console login is incomplete.
+const INCOMPLETE_LOGIN_SESSION_WARNING: &str = "browser session configuration is present but console login is incomplete; session cookies are ignored (bearer credentials only)";
+
+/// Decides which browser-session inputs a host installs. They are installed
+/// only under a complete console login — the condition that mounts login,
+/// logout and session introspection — so a host with an incomplete login is
+/// bearer-only. The warning is returned exactly when an incomplete login was
+/// handed something to install.
+fn browser_session_installation<Keys, Policy, Proof>(
+    login_complete: bool,
+    keys: Option<Keys>,
+    policy: Option<Policy>,
+    proof: Option<Proof>,
+) -> (
+    Option<Keys>,
+    Option<Policy>,
+    Option<Proof>,
+    Option<&'static str>,
+) {
+    if login_complete {
+        (keys, policy, proof, None)
+    } else {
+        let configured = keys.is_some() || policy.is_some() || proof.is_some();
+        (
+            None,
+            None,
+            None,
+            configured.then_some(INCOMPLETE_LOGIN_SESSION_WARNING),
+        )
+    }
+}
 
 pub fn run(args: &ServeArgs) -> u8 {
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
@@ -93,6 +132,92 @@ pub async fn run_with_shutdown(
         .parent()
         .filter(|dir| !dir.as_str().is_empty())
         .unwrap_or(Utf8Path::new("."));
+    let Ok(browser_session_policy) = BrowserSessionPolicy::from_server_config(&server.config)
+    else {
+        eprintln!("invalid browser session policy");
+        return 1;
+    };
+    let Ok(browser_session_keys) = server
+        .config
+        .browser_session_keys
+        .as_ref()
+        .map(|config| load_snapshot_keyring(config, dir))
+        .transpose()
+    else {
+        eprintln!("cannot load browser session snapshot keys");
+        return 1;
+    };
+    let browser_request_proof = match server
+        .config
+        .browser_request_proof
+        .as_ref()
+        .map(|config| load_request_proof_policy(config, dir))
+        .transpose()
+    {
+        Ok(policy) => policy,
+        Err(error) => {
+            eprintln!("{error}");
+            return 1;
+        }
+    };
+    let pending_login = server
+        .config
+        .console
+        .as_ref()
+        .and_then(|console| console.pending_login.as_ref());
+    let console_login_assembly = if let Some(pending) = pending_login {
+        // Same-config paired assembly: exactly one discovery provider is built.
+        // Malformed supplied login settings (including the pending policy itself,
+        // which is validated by the pending-login component) fail before any
+        // startup side effect.
+        let return_paths: Vec<&str> = pending.return_paths.iter().map(String::as_str).collect();
+        let assembly = ConsoleLoginRuntime::assemble_with_discovery(
+            &server.config,
+            dir.as_std_path(),
+            std::time::Duration::from_secs(pending.ttl_seconds),
+            pending.capacity,
+            &return_paths,
+        );
+        let Ok(assembly) = assembly else {
+            eprintln!("invalid console login configuration");
+            return 1;
+        };
+        // A fully configured opt-in fails closed without provisioned snapshot keys
+        // or under `--dev`. DiscoveryOnly outcomes remain discovery-only.
+        if matches!(assembly, ConsoleLoginAssembly::Complete(_)) {
+            if args.dev {
+                eprintln!("console login is not available in dev mode");
+                return 1;
+            }
+            let keys_provisioned = browser_session_keys
+                .as_ref()
+                .is_some_and(|ring| ring.for_encryption().is_ok());
+            if !keys_provisioned {
+                eprintln!("console login requires provisioned snapshot keys");
+                return 1;
+            }
+        }
+        assembly
+    } else {
+        // Legacy compatibility: configurations without `[console.pending_login]`
+        // keep the original independent discovery construction and diagnostics.
+        // Even a complete set of other prerequisites does not produce a runtime.
+        let Ok(console_policy) = policy_from_server_config(&server.config) else {
+            eprintln!("invalid console discovery policy");
+            return 1;
+        };
+        let Ok(console_discovery) = console_policy
+            .map(|policy| DiscoveryProvider::new(policy, dir.as_std_path()))
+            .transpose()
+        else {
+            eprintln!("cannot load console discovery trust");
+            return 1;
+        };
+        match console_discovery {
+            Some(discovery) => ConsoleLoginAssembly::DiscoveryOnly(Box::new(discovery)),
+            None => ConsoleLoginAssembly::Absent,
+        }
+    };
     let Some(query) = &server.config.query else {
         eprintln!("HTTP server needs signing_key_file in [query]");
         return 1;
@@ -201,11 +326,36 @@ pub async fn run_with_shutdown(
         auth_config,
         signing_key,
     );
-    let Ok(host) = host else {
+    let Ok(mut host) = host else {
         cleanup_startup(&store, &engine, l2_runtime).await;
         eprintln!("cannot initialize HTTP server signing key");
         return 3;
     };
+    // Browser-session state is installed under exactly the same `Complete`
+    // condition the route registration keys on — one truth, two consumers, no
+    // drift surface. Key, policy and proof loading above is unchanged: an
+    // invalid input still fails startup at its own loading step.
+    let login_complete = matches!(console_login_assembly, ConsoleLoginAssembly::Complete(_));
+    let (browser_session_keys, browser_session_policy, browser_request_proof, warning) =
+        browser_session_installation(
+            login_complete,
+            browser_session_keys,
+            browser_session_policy,
+            browser_request_proof,
+        );
+    host.browser_session_keys = browser_session_keys;
+    host.browser_session_policy = browser_session_policy;
+    host.browser_request_proof = browser_request_proof;
+    // Per-request resolver inputs follow the same condition. Evaluated before
+    // the assembly moves into the host. Capture stays per-request and pure;
+    // nothing is resolved here.
+    host.console_login_client_secret = match &server.config.console {
+        Some(console) if login_complete => {
+            Some(ConsoleSecretInputs::new(console.clone(), dir.to_owned()))
+        }
+        _ => None,
+    };
+    host.console_login_assembly = console_login_assembly;
     ontoforge_server::state::set_mcp_defaults(&store, deployment_mcp_defaults(args));
     if let Some((l2, monitor)) = l2_runtime {
         if ontoforge_server::state::set_l2_engine(&store, l2).is_err() {
@@ -218,6 +368,9 @@ pub async fn run_with_shutdown(
             eprintln!("cannot install L2 ACL monitor");
             return 3;
         }
+    }
+    if let Some(warning) = warning {
+        eprintln!("{warning}");
     }
     match Arc::new(host).serve(listener, shutdown).await {
         Ok(()) => 0,
@@ -299,3 +452,53 @@ fn deployment_mcp_defaults(args: &ServeArgs) -> McpDefaults {
 #[cfg(test)]
 #[path = "../tests/unit/serve.test.rs"]
 mod tests;
+
+/// Inline rather than beside the other `serve` unit tests because
+/// `tests/unit/serve.test.rs` is also included textually by the `cli_shutdown`
+/// and `cli_l2_identity` integration targets, where the private items of this
+/// module are out of reach.
+#[cfg(test)]
+mod browser_session_installation_tests {
+    use super::{INCOMPLETE_LOGIN_SESSION_WARNING, browser_session_installation};
+
+    /// All sixteen combinations of login completeness and the three optional
+    /// browser-session inputs: everything is installed exactly under a
+    /// complete login, and the warning appears exactly when an incomplete
+    /// login was handed something to install.
+    #[test]
+    fn browser_session_state_installs_only_under_a_complete_login() {
+        let mut combinations = 0;
+        for login_complete in [false, true] {
+            for keys in [None, Some("keys")] {
+                for policy in [None, Some("policy")] {
+                    for proof in [None, Some("proof")] {
+                        combinations += 1;
+                        let configured = keys.is_some() || policy.is_some() || proof.is_some();
+                        let (installed_keys, installed_policy, installed_proof, warning) =
+                            browser_session_installation(login_complete, keys, policy, proof);
+                        if login_complete {
+                            assert_eq!(
+                                (installed_keys, installed_policy, installed_proof),
+                                (keys, policy, proof),
+                                "a complete login installs everything it was given"
+                            );
+                            assert_eq!(warning, None, "a complete login never warns");
+                        } else {
+                            assert_eq!(
+                                (installed_keys, installed_policy, installed_proof),
+                                (None, None, None),
+                                "an incomplete login installs no browser-session state"
+                            );
+                            assert_eq!(
+                                warning,
+                                configured.then_some(INCOMPLETE_LOGIN_SESSION_WARNING),
+                                "an incomplete login warns exactly when something was configured"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(combinations, 16, "every combination is exercised");
+    }
+}
