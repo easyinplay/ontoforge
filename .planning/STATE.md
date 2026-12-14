@@ -1,87 +1,111 @@
 ---
 gsd_state_version: "1.0"
-milestone: v1.1
-milestone_name: Gap Closure
+milestone: v2.0
+milestone_name: Admin Console
+status: in_progress
+stopped_at: context exhaustion at 75% (2026-11-27)
+last_updated: "2026-11-30T00:00:00.000Z"
+state_head: 9cbaaf80cf3381dfeac86fc629d2a8caf97e8d65
+progress:
+  total_phases: 10
+  completed_phases: 0
+  total_plans: 17
+  completed_plans: 0
+last_activity: 2026-11-18
 current_phase: 13
 current_phase_name: Admin Console Control-Plane Contract
-status: v2-milestone-start
-stopped_at: v2.0 Admin Console milestone registered (Phases 13-17); Phase 13 contract design next
-last_updated: "2026-11-10T15:40:00Z"
-last_activity: 2026-11-09
-last_activity_desc: v2.0 milestone registered; CON-01..06 + boundary second-opinion accepted (6-layer model, webhook egress split, file-vs-managed ownership)
-state_head: d6764e2
-progress:
-  total_phases: 5
-  completed_phases: 0
-  total_plans: 3
-  completed_plans: 3
+last_activity_desc: B3n26 standalone Console login runtime verified offline
 ---
 
 # Project State
 
 ## Current Position
-v1.1 SHIPPED+ARCHIVED; v2.0 Admin Console milestone registered
-CON-01..06 + Phases 13-17 in ROADMAP/REQUIREMENTS
-Consult (gpt-6-1-sol): apps/console monorepo / React+Vite+AntD+TanStack / OIDC+server-session / 受保护管理Action / change-set发布 / DB源配置+凭据引用白名单
-Next: Phase 13 控制面契约设计
+
+v1.1 SHIPPED+ARCHIVED → v2.0 Admin Console milestone in progress.
+Phase 13 (contract): **design docs corrected to v2; NOT complete** — ROADMAP success
+criteria are behavioral/runtime and still unmet.
+
+Next: whole-flow synthetic runtime acceptance before route activation.
+B3j02 pure CSRF functional/native leaf accepted; no route activation.
+Delivered: B3k02 startup/Host ownership; quick261118-lss, scoped Windows PASS.
+Evidence:`phases/13-admin-console-contract/13-B3K-02-VERIFICATION.md`.
+Latest: B3n26 standalone Console login runtime, 13-B3N-26-VERIFICATION.md.
+Details:`phases/13-admin-console-contract/13-B3I-02-CAPTURE-ANALYSIS.md`;
+debug:`debug/b3i02-windows-http.md` (both relative to `.planning/`).
+B3j01 accepted work preserved.
+B3i02 current Windows suite passed six runs; historical reset cause unknown.
+Full design/integration/runtime gates remain in phase `task_plan.md`.
 
 ## Project Reference
 
-See: .planning/PROJECT.md (updated 2026-11-08 after v1.1 milestone start)
+See: `.planning/PROJECT.md`.
 
 **Core value:** 定义一次 ontology，应用和 agent 就能通过 REST 与 MCP 两个同等地位的出口，对同一份对象图做受控的读写：写入一律经 Action 校验与授权，每次写入都可审计。
 
 ## Evidence Pointers
 
-- v1.1 需求与 traceability：`.planning/REQUIREMENTS.md`（REL-01..REL-07）
-- v1.1 roadmap：`.planning/ROADMAP.md`（Phase 8-12）
-- v1.0 归档总入口：`.planning/milestones/`（`v1.0-ROADMAP.md`、`v1.0-phases/`、`v1.0-audit/`）
-- Phase 08 工件：`.planning/phases/08-production-webhook-end-to-end-delivery/`
-- Phase 10 工件：`.planning/phases/10-audit-timing-split/`（PR #14）
-- Phase 11 工件：`.planning/phases/11-product-layer-wording/`（PR #13）
+- Phase 13 工件：`.planning/phases/13-admin-console-contract/`（13-01-CONTRACT.md v2、13-01-PLAN.md、task_plan.md、progress.md、findings.md、VERIFICATION-13-01.txt）
+- v2.0 需求：`.planning/REQUIREMENTS.md`（CON-01..CON-07）；v1.1 REL-01..07 全部 Complete
+- v2.0/v1.1 roadmap：`.planning/ROADMAP.md`（Phase 13-17 / 8-12）
+- v1.0 归档总入口：`.planning/milestones/`；v1.1 阶段工件：`.planning/milestones/v1.1-phases/`
 
-## Accumulated Context
+## Decisions
 
-### Decisions
+- Phase 13 contract v2 的 8 项设计决策与已核实代码事实：见 phase `findings.md`（单一事实源，此处不复制）。
+- §6.6 例外已由 ADR 0033 接受；B3 浏览器登录/会话其余门（crypto/store/login/coherent-read）仍未过，不得启用 cookie 认证。
+- 双评审已裁决（13-REVIEW-DISPOSITION.md）；会话持久化已定（SQLite+PG）。CON-01..07 需求齐，场景 S-01..S-39。CON-07 客户端侧证据已冻结（Authenticator 4/4 + Codex OAuth 登录通过，Claude PTY 受阻仅记录；见 13-MCP-CLIENT-VERIFICATION.md）；本地授权/撤销与完整集成仍待，未锁定生产 AS；§6.6 剩余实现门仍挂起。
+- v1.x 已签收的 blocker/延期项不再展开，查 `.planning/milestones/` 与
+  `.planning/handoff/` 归档（含 REL-03 systemd 人工签字、v1.0 audit `gaps_found` dated 快照）。
 
-- ADR-0032：私有数据源不按数据库类型单列，措辞统一「私有 Trino 数据源」；Phase 11 已落到产品层（PR #13）。
-- 机器可判定部分与人工验收显式切分，结论位固定 `VERDICT: PENDING`，执行者不代签。
-- 生产 webhook 联调在 GitHub Actions Linux runner 执行；systemd 自动拉起为人工签字项。
-- [Phase 10] 拆分方案经 gpt-6-1-sol 独立复核一致：cap 断言拆为「一 fixture 一查询」两个确定性测试；pending-age 期限用 BEGIN EXCLUSIVE 锁制造真实 sink 失败；cardinality E2E 只放宽预算不改语义。
-- 完整决策日志见 PROJECT.md Key Decisions 表与 `.planning/adr/`；Phase 08 细节决策见 phase dir。
+## Remaining Work
 
-### Blockers/Concerns
-
-- ⚠️ [Phase 09] systemd 实际自动拉起本机 Windows 无法覆盖，只能人工签字（Phase 08 已签署解除前置）。
-- ⚠️ [v1.0 milestone] v1.0 审计结论仍是 `gaps_found`（dated 快照）；v1.1 只追加复核记录，不改写审计文件正文。
-- ✅ [Phase 10] 混用墙钟测试已拆分，`--test-threads=1` 已移除，workspace 默认并行度全绿（PR #14）。
-- ✅ [Phase 11] 产品层 SQL Server 点名已清零，02-10-SUMMARY 加 superseded 注解（PR #13）。
-
-### Remaining Work
-
-- Phase 09（systemd）：机器可判定证据 + 人工签字两部分；待 Phase 08 签署后启动。
-- Phase 12（release）：须 Phase 8-11 全部验收 + 人工门齐后执行。
-- WINDOWS.md 双表示已同步：14 open / 8 fixed / 22 total。
+- Phase 13: A5 剩余门 → B1–B5 完整实现；S-01..S-39 场景验收 pending。
+- Phase 14-17: sketch only（见 13-01-PLAN.md 下游节）。
 - 未跟踪的 `docs/README.md`、`docs/foundry/`、`docs/images/`（公开文档镜像）不入库。
 
-### Deferred Items
+## Blockers
 
-|| Category | Item | Status | Deferred At | Milestone |
-||----------|------|--------|-------------|-----------|
-|| manual_signoff | REL-03：systemd unit 的实际自动拉起行为（CI 只覆盖机器可判定的崩溃信号与恢复投递） | deferred_manual | 2026-11-08 | v1.1 |
-|| uat_gaps | 07.2/07.2-UAT.md（frontmatter `status: completed`，模板期望 `complete`，属状态串误报） | acknowledged | 2026-11-08 | v1.0 |
-|| deferred_items | 05/deferred-items.md（生产环境 `webhook-worker` 联调等） | acknowledged | 2026-11-08 | v1.0 |
-|| deferred_items | 06/deferred-items.md（审计时间敏感项与 16 MiB 行上限共用墙钟） | resolved-in-phase-10 | 2026-11-08 | v1.0 |
-
-v1.1 承接映射：05 → Phase 08 / 09（REL-01..03）、06 → Phase 10（REL-04）、07.2 与 Phase 02 措辞 / 快照项 → Phase 11（REL-05 / 06）。
+- B3i02 historical reset not reproduced in the latest rerun; cause unproved.
+- Native code-simplifier unavailable; strict Verify tail not passed. Original RED-exit provenance and historical/T3 gaps retained, not functional blockers.
 
 ## Session Continuity
 
-Last session: 2026-11-10T15:40:00Z
-Stopped at: v2.0 milestone skeleton; Phase 13 contract design next
-Resume file: .planning/handoff/ontoforge-devin-2026-11-09.md
+Last session: 2026-11-27T12:04:09.850Z
+Stopped at: context exhaustion at 75% (2026-11-27)
+Resume file: `.planning/phases/13-admin-console-contract/progress.md`
 
 ## Operator Next Steps
 
-- 全部 PR 已合并入 main（HEAD 74fa55e）
-- v1.1 已发布；后续可跑 milestone audit 或开启下一 milestone
+- H4/B3g Unix/B3i01 已功能/native验收；B3i02 当轮 Windows HTTP 通过，见13-B3I-02-VERIFICATION.md；整体登录未验收。
+- B1 本地组/管理授权、MCP 本地委托及完整 B3 登录/持久化仍待实现。
+
+## Quick Tasks Completed
+
+| ID | Task | Date | Commit |
+| --- | --- | --- | --- |
+| 261117-pia | B3j02 pure CSRF; scoped evidence in phase verification | 2026-11-17 | none |
+| 261127-wic | Phase 13 unrouted Console login response composer (decision A); reviewer-approved, lead rerun green | 2026-11-30 | none |
+| 261130-gxf | Phase 13 activation gate scoping map (15 prerequisites, 5 slices); owner decision points enumerated | 2026-11-30 | none |
+| 261130-hmp | P-00 target-state matrix locked (M/N/E/D/X/L rows); owner decisions incorporated via independent review | 2026-11-30 | none |
+| 261130-il7 | P-04 response-contract lock: binding cookie `__Host-of_login`, §1.4 three codes, fixture E-table mapping; reviewer approved | 2026-11-30 | none |
+| 261130-kfj | P-02 production handler skeleton (unwired): extraction, E-table mapping, error= denial path, InvalidReturn split; reviewer approved | 2026-11-30 | none |
+| 261130-kfj-p01 | P-01 production deferred secret resolution: ConsoleSecretReference module, canary counting evidence, fixture adoption; reviewer approved | 2026-11-30 | none |
+| 261201-dws | P-06 coherent-read adjudication: single-transaction decision seam shape owner-approved; CR-1..CR-8 citable by P-05 | 2026-12-01 | none |
+| 261201-phq | P-06 task1 decision seam storage: migration 0008, session_decision coherent read, restore refactor; reviewer approved | 2026-12-02 | none |
+| 261202-l5t | P-06 task2 coherence race harness: CR-2/CR-3/CR-6 driven interleavings both backends; reviewer approved; P-06 closed | 2026-12-02 | none |
+| 261202-u6w | P-05 slice1 cookie auth composition core: session_decision wiring, AUTH_AMBIGUOUS, disabled enforcement, owner-locked MCP gate; reviewer approved | 2026-12-02 | none |
+| 261202-u6w-b3i02 | B3i02 root cause CONVICTED: AdGuard WFP driver DPI-intercepting loopback HTTP; owner exited AdGuard, listeners green | 2026-12-03 | none |
+| 261203-hby | P-03 ACTIVATION PIVOT: login/callback routes registered, full listener evidence matrix green, E-03 flip done; reviewer approved | 2026-12-03 | none |
+| 261204-pvf | P-05 HTTP session evidence: real-listener SQLite S-15/S-21..S-24 green; S-25 left pending | 2026-12-04 | none |
+| 261204-u1i | D-01.2 atomic login issuance: 403-disabled + no-cookie + zero-row evidence; git deviation rolled back per owner | 2026-12-04 | none |
+| 261205-v45 | P-07 mutation proof enforcement: scope-first ordering, 403 CSRF_MISMATCH before body; reviewer approved | 2026-12-05 | none |
+| 261206-g1b | P-08 sensitive cache-control finalizer: singleton no-store on auth namespace + cookie-presenting rejections | 2026-12-06 | none |
+| 261206-n21 | P-09 session introspection + CSRF delivery: cookie-only dispatch, 3-key JSON, no-store | 2026-12-06 | none |
+| 261206-qqh | MCP admission fixture correction: single invalid bearer now 401; full server lib+tests green | 2026-12-06 | none |
+| 261206-u8p | P-10 guarded logout: POST /api/auth/logout, proof gate, terminal revoke 204, restart-durable 401 | 2026-12-06 | none |
+| 261206-ui8 | P-11 SQLite rotation overlap sub-slice only: overlap decrypt-read, retire fail-closed, rollback control | 2026-12-06 | none |
+| 261206-v1y | P-12b retention scheduler: host-owned purge loop, bounded batches, clean shutdown; SQLite+PG storage evidence | 2026-12-06 | none |
+| 261207-w5b | OpenAPI snapshot license drift repaired via existing export path; ontoforge-api green | 2026-12-07 | none |
+
+Latest uncommitted quick completion uses the current pointer and SUMMARY above;
+registry-appender commit-attribution limitation is recorded in B3j03 verification.

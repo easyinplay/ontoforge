@@ -19,6 +19,7 @@ use serde_json::{Map, Value};
 use super::AuthnError;
 use super::jwks::{JwksCache, JwksPolicy};
 use super::principal::{Principal, principal_from_claims};
+use super::signing_keys::SigningAlgorithms;
 
 /// Largest accepted `ca_file`, in bytes.
 const MAX_CA_BYTES: u64 = 1024 * 1024;
@@ -50,6 +51,8 @@ impl OidcVerifier {
             }
             algorithms.push(algorithm);
         }
+        let signing_algorithms = SigningAlgorithms::new(&algorithms)
+            .map_err(|error| AuthnError::Config(error.to_string()))?;
         let uri = Url::parse(&cfg.jwks_uri).map_err(|_| {
             AuthnError::Config(format!(
                 "issuer `{}`: `jwks_uri` is not a valid URL",
@@ -81,7 +84,7 @@ impl OidcVerifier {
             algorithms,
             leeway_secs: cfg.leeway_secs,
             groups_claim: cfg.groups_claim.clone(),
-            jwks: JwksCache::new(uri, client, policy),
+            jwks: JwksCache::new(uri, client, policy, signing_algorithms),
         })
     }
 

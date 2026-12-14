@@ -152,6 +152,11 @@ fn host(
         auth: original.auth,
         auth_config: original.auth_config,
         tokens: original.tokens,
+        browser_session_keys: original.browser_session_keys,
+        browser_session_policy: original.browser_session_policy,
+        browser_request_proof: original.browser_request_proof,
+        console_login_assembly: original.console_login_assembly,
+        console_login_client_secret: original.console_login_client_secret,
     }
 }
 

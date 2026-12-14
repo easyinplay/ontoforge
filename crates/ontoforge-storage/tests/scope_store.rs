@@ -497,7 +497,7 @@ fn scope_tables_written_only_by_scope_store() {
     )];
     assert_eq!(files_naming("of_role", &sample), ["sample.rs"]);
 
-    for table in ["of_role", "of_role_binding", "of_admin_audit"] {
+    for table in ["of_role", "of_role_binding", "of_admin_audit", "of_user"] {
         assert_eq!(
             files_naming(table, &sources),
             ["scope_store.rs"],
@@ -552,7 +552,8 @@ async fn record_login_creates_user_once() {
             "issuer",
             "subject",
             "created_at",
-            "last_login_at"
+            "last_login_at",
+            "disabled_at"
         ],
         "no groups, claims or permissions are stored (D-04)"
     );

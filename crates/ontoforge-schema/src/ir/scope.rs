@@ -3,8 +3,10 @@
 //! A scope directory holds `kind: Role` and `kind: RoleBinding` documents, kept apart
 //! from the ontology definition and its `SourceBinding` files. A `Role` lists grants
 //! (ADR-0018, ADR-0019); a `RoleBinding` attaches a role to users and groups. Group
-//! membership is never stored: it comes from the token's `groups` claim (D-02), and a
-//! user is identified by its principal id `"<iss>|<sub>"` (D-04).
+//! membership is never stored on the generic bearer path: it comes from the token's
+//! `groups` claim (D-02), and a user is identified by its principal id `"<iss>|<sub>"`
+//! (D-04). The sole planned exception is ADR 0033's dedicated encrypted browser-session
+//! evidence DTO (not yet implemented).
 //!
 //! These types only describe the document shape. Whether a named object type,
 //! property or action exists is checked against the ontology elsewhere.

@@ -105,6 +105,11 @@ async fn start(block: bool) -> Running {
         auth: original.auth,
         auth_config: original.auth_config,
         tokens: original.tokens,
+        browser_session_keys: None,
+        browser_session_policy: None,
+        browser_request_proof: None,
+        console_login_assembly: ontoforge_server::console_login::ConsoleLoginAssembly::Absent,
+        console_login_client_secret: None,
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());

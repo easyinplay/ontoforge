@@ -162,6 +162,11 @@ fn host<E>(f: &Fixture, engine: E, auth: Authenticator) -> Arc<ServerHost<E>> {
         auth,
         auth_config: f.config.clone(),
         tokens: TokenCodec::new(b"tracer-token-key".to_vec()).unwrap(),
+        browser_session_keys: None,
+        browser_session_policy: None,
+        browser_request_proof: None,
+        console_login_assembly: ontoforge_server::console_login::ConsoleLoginAssembly::Absent,
+        console_login_client_secret: None,
     })
 }
 

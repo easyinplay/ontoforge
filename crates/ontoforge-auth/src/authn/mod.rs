@@ -17,6 +17,7 @@ pub mod dev;
 pub mod jwks;
 mod oidc;
 pub mod principal;
+pub mod signing_keys;
 
 use dev::DevVerifier;
 use oidc::OidcVerifier;

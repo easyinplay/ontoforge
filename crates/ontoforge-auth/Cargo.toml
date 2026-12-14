@@ -11,17 +11,22 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+base64 = "=0.22.1"
+subtle = "=2.6.1"
 ontoforge-schema = { path = "../ontoforge-schema" }
 ontoforge-expr = { path = "../ontoforge-expr" }
 ontoforge-engine = { path = "../ontoforge-engine" }
 jsonwebtoken.workspace = true
 getrandom.workspace = true
 reqwest.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["net"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 secrecy.workspace = true
+hmac = { version = "0.13.0", features = ["zeroize"] }
+sha2 = { version = "0.11.1", default-features = false, features = ["zeroize"] }
+chacha20poly1305.workspace = true
 camino.workspace = true
 chrono.workspace = true
 indexmap.workspace = true

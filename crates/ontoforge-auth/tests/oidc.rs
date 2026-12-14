@@ -9,6 +9,7 @@ use camino::Utf8Path;
 use jsonwebtoken::jwk::Jwk;
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode, get_current_timestamp};
 use ontoforge_auth::authn::jwks::{Clock, JwksCache, JwksPolicy};
+use ontoforge_auth::authn::signing_keys::SigningAlgorithms;
 use ontoforge_auth::{Authenticator, AuthnError, Principal};
 use ontoforge_engine::config::AuthConfig;
 use ontoforge_expr::rowpred::{AttrValue, Scalar};
@@ -177,6 +178,7 @@ fn cache_for(server: &MockServer, clock: &Arc<TestClock>) -> JwksCache {
         reqwest::Url::parse(&jwks_url(server)).expect("url"),
         reqwest::Client::new(),
         JwksPolicy::default(),
+        SigningAlgorithms::new(&[Algorithm::RS256, Algorithm::ES256]).expect("signing algorithms"),
         Arc::clone(clock) as Arc<dyn Clock>,
     )
 }

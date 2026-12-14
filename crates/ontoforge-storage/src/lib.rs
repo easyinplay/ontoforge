@@ -3,6 +3,7 @@
 //! Dependency direction: storage -> schema, expr, auth, engine. `ontoforge-query` (Phase 4) and
 //! `ontoforge-action` depend on this crate, never the other way round.
 
+pub mod browser_sessions;
 pub mod commit;
 pub mod ddl;
 pub mod diff;

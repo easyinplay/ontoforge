@@ -12,6 +12,7 @@ pub mod attrs;
 pub mod basetype;
 pub mod binding;
 pub mod link;
+pub mod management;
 pub mod manifest;
 pub mod names;
 pub mod object;
@@ -28,6 +29,7 @@ pub use binding::{
     SourceBinding, SourceRef,
 };
 pub use link::{Cardinality, LinkEnd, LinkType};
+pub use management::ManagementPermission;
 pub use manifest::Manifest;
 pub use names::{
     ActionTypeName, LinkEndName, LinkTypeName, ObjectTypeName, OntologyName, ParameterName,

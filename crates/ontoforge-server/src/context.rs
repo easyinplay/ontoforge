@@ -398,23 +398,25 @@ pub struct RequestContext {
     pub drift: Arc<crate::drift::DriftView>,
 }
 
-pub async fn build<E: Engine + Send + Sync + 'static>(
+/// Bearer-only authentication core — the byte-identical body of the pre-dispatch
+/// `build`. `raw` is the selector's raw `Authorization` header value including the
+/// scheme; scheme stripping happens here exactly as it did before the split, so
+/// a non-`Bearer`-scheme value reads as absent (401), never as malformed.
+pub(crate) async fn build_bearer<E: Engine + Send + Sync + 'static>(
     host: &ServerHost<E>,
-    headers: &HeaderMap,
+    raw: &[u8],
     api_name: &str,
+    request_id: &str,
 ) -> Result<(RequestContext, String), Response> {
-    let request_id = ulid::Ulid::generate().to_string();
-    let bearer = (headers.get_all(header::AUTHORIZATION).iter().count() == 1)
-        .then(|| headers.get(header::AUTHORIZATION))
-        .flatten()
-        .and_then(|value| value.to_str().ok())
+    let bearer = std::str::from_utf8(raw)
+        .ok()
         .and_then(|value| value.strip_prefix("Bearer "));
     let Some(bearer) = bearer else {
         return Err(error::wire(
             StatusCode::UNAUTHORIZED,
             "UNAUTHENTICATED",
             api_name,
-            &request_id,
+            request_id,
         ));
     };
     let Ok(principal) = host.auth.authenticate(bearer).await else {
@@ -422,7 +424,7 @@ pub async fn build<E: Engine + Send + Sync + 'static>(
             StatusCode::UNAUTHORIZED,
             "UNAUTHENTICATED",
             api_name,
-            &request_id,
+            request_id,
         ));
     };
     let Ok(snapshot) = host.store.request_snapshot().await else {
@@ -430,7 +432,7 @@ pub async fn build<E: Engine + Send + Sync + 'static>(
             StatusCode::SERVICE_UNAVAILABLE,
             "STORE_UNAVAILABLE",
             api_name,
-            &request_id,
+            request_id,
         ));
     };
     let Ok(compiled) = compile_scope(&ScopeInputs {
@@ -444,7 +446,7 @@ pub async fn build<E: Engine + Send + Sync + 'static>(
             StatusCode::SERVICE_UNAVAILABLE,
             "SCOPE_UNAVAILABLE",
             api_name,
-            &request_id,
+            request_id,
         ));
     };
     Ok((
@@ -454,14 +456,58 @@ pub async fn build<E: Engine + Send + Sync + 'static>(
             active: snapshot.active,
             scope: compiled.for_principal(&principal),
         },
-        request_id,
+        request_id.to_owned(),
     ))
 }
 
+/// Pre-dispatch bearer entry: extracts the raw `Authorization` bytes from the
+/// header map exactly as the pre-split `build` did (at most one value, ASCII-only
+/// via `to_str`), then delegates to [`build_bearer`]. Retained for direct
+/// bearer-path callers.
+pub async fn build<E: Engine + Send + Sync + 'static>(
+    host: &ServerHost<E>,
+    headers: &HeaderMap,
+    api_name: &str,
+) -> Result<(RequestContext, String), Response> {
+    let request_id = ulid::Ulid::generate().to_string();
+    let raw = (headers.get_all(header::AUTHORIZATION).iter().count() == 1)
+        .then(|| headers.get(header::AUTHORIZATION))
+        .flatten()
+        .and_then(|value| value.to_str().ok())
+        .map(str::as_bytes);
+    match raw {
+        Some(raw) => build_bearer(host, raw, api_name, &request_id).await,
+        None => Err(error::wire(
+            StatusCode::UNAUTHORIZED,
+            "UNAUTHENTICATED",
+            api_name,
+            &request_id,
+        )),
+    }
+}
+
 pub fn has_forged_context(headers: &HeaderMap) -> bool {
-    ["x-principal", "x-roles", "x-scope", "x-limits"]
-        .iter()
-        .any(|name| headers.contains_key(*name))
+    [
+        "x-principal",
+        "x-roles",
+        "x-scope",
+        "x-limits",
+        "x-of-impersonate",
+    ]
+    .iter()
+    .any(|name| headers.contains_key(*name))
+}
+
+/// Explicit write/read classification of one dispatch (P-07, contract §6.4).
+/// The intent is declared by the ROUTE's caller, never inferred from method
+/// or body: semantic read-only POSTs (query/aggregate) declare `Read`, while
+/// the action route declares `Mutation` for its whole surface — including
+/// `validateOnly`, which is a mutation intent the proof gate must classify
+/// before the body exists to be inspected.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MutationIntent {
+    Read,
+    Mutation,
 }
 
 pub async fn context_from_headers<E: Engine + Send + Sync + 'static>(
@@ -469,6 +515,17 @@ pub async fn context_from_headers<E: Engine + Send + Sync + 'static>(
     headers: HeaderMap,
     api_name: &str,
 ) -> Result<(RequestContext, String), Response> {
+    context_from_headers_intent(host, headers, api_name, MutationIntent::Read).await
+}
+
+pub(crate) async fn context_from_headers_intent<E: Engine + Send + Sync + 'static>(
+    host: &ServerHost<E>,
+    headers: HeaderMap,
+    api_name: &str,
+    intent: MutationIntent,
+) -> Result<(RequestContext, String), Response> {
+    // Forged-context rejection precedes carrier selection and every later
+    // check — including any proof verdict — regardless of intent.
     if has_forged_context(&headers) {
         let id = ulid::Ulid::generate().to_string();
         return Err(error::wire(
@@ -478,7 +535,65 @@ pub async fn context_from_headers<E: Engine + Send + Sync + 'static>(
             &id,
         ));
     }
-    build(host, &headers, api_name).await
+    // Proof fields are never split out of the header map: the borrowed map
+    // itself is passed to the cookie leg when — and only when — the dispatch
+    // is a mutation intent, and the verifier reads the exact uncombined field
+    // bytes out of it there. A bearer or absent carrier never consults them,
+    // and a read-intent dispatch never exposes the map to the verifier at all.
+    let request_id = ulid::Ulid::generate().to_string();
+    match crate::cookie_auth::select_carrier(&headers, api_name, &request_id) {
+        crate::cookie_auth::Carrier::Reject(response) => Err(response),
+        crate::cookie_auth::Carrier::Absent => Err(error::wire(
+            StatusCode::UNAUTHORIZED,
+            "UNAUTHENTICATED",
+            api_name,
+            &request_id,
+        )),
+        crate::cookie_auth::Carrier::Authorization(raw) => {
+            build_bearer(host, raw, api_name, &request_id).await
+        }
+        crate::cookie_auth::Carrier::SessionCookie(raw) => {
+            // Contract §6.8: the browser session cookie is not an MCP credential.
+            // Owner-locked 2026-12-02: until the MCP harmonization adjudication,
+            // the cookie leg on the MCP surface fails closed as unauthenticated —
+            // identical to the absent-credential envelope so the surface does not
+            // enumerate which leg failed. Bearer behavior on MCP is unchanged.
+            if api_name == "mcp" {
+                return Err(error::wire(
+                    StatusCode::UNAUTHORIZED,
+                    "UNAUTHENTICATED",
+                    api_name,
+                    &request_id,
+                ));
+            }
+            // The selector guarantees cookie-octet bytes (0x21–0x7e subset);
+            // UTF-8 conversion is infallible by construction.
+            let cookie = std::str::from_utf8(raw).expect("selector byte-class guarantee");
+            crate::cookie_auth::authenticate_cookie(
+                host,
+                cookie,
+                api_name,
+                &request_id,
+                (intent == MutationIntent::Mutation).then_some(&headers),
+                false,
+            )
+            .await
+            .map(|(outcome, id)| {
+                if intent == MutationIntent::Read {
+                    crate::cache_control::mark_authenticated_cookie_read();
+                }
+                // The general dispatch passes `false` above, so the
+                // metadata-carrying variant is never produced here; the
+                // match stays total regardless — extracting the context is
+                // correct for either variant and never a panic path.
+                let ctx = match outcome {
+                    crate::cookie_auth::CookieOutcome::General(ctx)
+                    | crate::cookie_auth::CookieOutcome::Introspection { ctx, .. } => ctx,
+                };
+                (ctx, id)
+            })
+        }
+    }
 }
 
 pub async fn authenticate_mcp<E: Engine + Send + Sync + 'static>(
