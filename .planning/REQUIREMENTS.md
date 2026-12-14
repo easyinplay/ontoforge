@@ -75,9 +75,10 @@ Which phases cover which requirements. Updated during roadmap creation.
 
 ## v2.0 Admin Console (Phases 13-17)
 
-- [ ] **CON-01**: 全部管理写（定义发布/source 启停/role 绑定/outbox 重试）经受保护管理 Action，授权规则不可被普通 action 编辑提权
+- [ ] **CON-01**: 全部管理写（定义发布/source 启停/role 绑定/outbox 重试）经受保护管理 Action，授权规则不可被普通 action 编辑提权。RBAC 为基础：用户或组经 RoleBinding 关联角色，角色承载业务/管理权限及资源范围；支持多角色，默认拒绝；后端统一执行并审计，权限使用与委派能力分离。管理台须能创建本地组、重命名、增删成员并把组绑定到角色；组元数据、成员关系与组角色绑定在 SQLite/PG 持久保存；本地组与外部 IdP 组为不同身份来源，外部组成员关系在本地只读，不因显示名相同而合并。
 - [ ] **CON-02**: 数据源凭据经服务端 url_env/url_file 引用解析且永不明文回传；引用白名单+按 principal 授权可用引用；连接测试与出站每次校验（create/modify/test/send 一致，防 DNS/跳转绕过）；webhook target 受管但出站策略 ops 所有；全输出脱敏
 - [ ] **CON-03**: source 配置 DB 持久化（revision/enabled）；六层权限模型（bootstrap+安全信任根=TOML-only / 受管领域+集成配置=UI / 凭据=永不进 UI / 运行时=只读）；文件模式 vs 受管模式任一时刻单权威，启动校验拒绝歧义双配置；desired/applied/health 状态分离
 - [ ] **CON-04**: OIDC 自托管 IdP 登录 + 服务端会话（HttpOnly/Secure/SameSite/CSRF/撤销），dev-token 仅限开发模式，首管理员 CLI bootstrap
 - [ ] **CON-05**: ontology 定义以 change-set 校验发布（引用完整性+乐观锁+破坏性阻断），变更与审计可靠关联
-- [ ] **CON-06**:  SPA（React+Vite+TS+AntD+TanStack Query+仓内 SDK），同源服务端会话，发行物含预构建静态资源且离线可建
+- [ ] **CON-06**: `apps/console` SPA（React+Vite+TS+AntD+TanStack Query+仓内 SDK），同源服务端会话；官方发行物含预构建 console 静态资源，且在预置工具链与依赖缓存的前提下离线可建；console 为独立构建的静态产物——宿主打包可选仅指核心后端的构建/运行不依赖 Node 或预构建 dist，官方产品发行仍包含 console；公共契约类型经 SDK codec（i64/u64 以十进制字符串）保持 JS 精度与前后端一致
+- [ ] **CON-07**: MCP 访问须支持两种授权模式（用户明确选择两种都要）：(a) 用户添加 MCP URL 后自动发起授权发现与浏览器登录+委托同意，受支持客户端无需手工复制凭据；(b) 无人值守 agent 使用预授权的独立服务主体身份。授权须资源绑定的最小范围、可撤销/可过期，与后端同一 RBAC 一致执行；URL 本身不含原始秘密或长效 token；业务写操作仍经业务 Action，管理写操作经受保护管理 Action。最终协议/兼容版本与客户端支持范围待调研确认，不得声称所有客户端均支持。
