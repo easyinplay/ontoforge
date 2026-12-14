@@ -490,3 +490,219 @@ jobs:
       - name: Clean up the PostgreSQL container
         if: ${{ always() && steps.checkout.outcome == 'success' }}
         run: bash ci/query-services.sh cleanup
+
+  # Console login over loopback TLS and the browser session store on Linux (Phase 13, D2 in
+  # 13-INTEGRATION-DISPOSITION.md). The cases are #[ignore]d because they need a driver outside
+  # the test binary: Python drivers under crates/*/tests/data build them with their own locked and
+  # offline `cargo test --no-run`, then serve discovery, token and JWKS over temporary certificates
+  # to the real host and assert exact connection counts. The store cases are #[ignore]d behind
+  # `embedded-pg`; the two browser-session suites pin 18.6.1 and refuse to download their
+  # PostgreSQL, and the upgrade case uses the same server. Every run of them so far was on Windows;
+  # this job is the Linux evidence route. It is NOT a required check: it burns in on pull requests
+  # and may count for the P-14 gate only after at least ten consecutive runs spanning at least two
+  # weeks without unexplained failures.
+  phase13-console-session:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: "1.98.0"
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      # The drivers build with their own `cargo test --locked --offline`, so the registry has to be
+      # complete before the first build. Every cargo command of this job is offline for the same
+      # reason: a crate that the fetch did not bring fails here, once, with a clear message.
+      - name: Fetch every dependency so that all later builds resolve offline
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fetch --locked
+          # The drivers write their logs here.
+          mkdir -p target/phase13-console
+      # One PostgreSQL for the whole job, fetched here. The store suites do not download their
+      # server: both `start_pg` helpers (tests/browser_sessions.rs and
+      # src/browser_sessions/mod.rs) ask postgresql_embedded 0.21.0 for exactly 18.6.1 and assert,
+      # before `setup()`, that it is installed under ~/.theseus/postgresql/18.6.1, which no fresh
+      # runner has. Fetch what the crate would have fetched itself: release 18.6.1 of
+      # theseus-rs/postgresql-binaries, the source of its `theseus` feature, extracted without the
+      # top-level directory exactly as the crate does. The hash is pinned here, not read from the
+      # .sha256 asset next to the archive, so that a replaced archive fails the step. The download
+      # is public, so the step gets no token.
+      - name: Prefetch the PostgreSQL 18.6.1 server binaries (theseus build)
+        env:
+          PG_VERSION: "18.6.1"
+          PG_TARGET: x86_64-unknown-linux-gnu
+          PG_SHA256: "e84b02dd8d0ce5879fb697330a789231c8b8f8d958dae3ad4d90fecc710b1315"
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="postgresql-${PG_VERSION}-${PG_TARGET}.tar.gz"
+          file="$RUNNER_TEMP/$archive"
+          curl -fsSL --retry 3 --output "$file" \
+            "https://github.com/theseus-rs/postgresql-binaries/releases/download/${PG_VERSION}/${archive}"
+          echo "$PG_SHA256  $file" | sha256sum --check --strict -
+          install_dir="$HOME/.theseus/postgresql/${PG_VERSION}"
+          mkdir -p "$install_dir"
+          tar -xzf "$file" -C "$install_dir" --strip-components=1
+          for executable in postgres initdb pg_ctl; do
+            if ! test -x "$install_dir/bin/$executable"; then
+              echo "::error::$executable is missing under $install_dir/bin"
+              exit 1
+            fi
+          done
+          # A binary that is there but does not run on this runner must fail here, not later.
+          if ! version=$("$install_dir/bin/initdb" --version); then
+            echo "::error::initdb of the prefetched PostgreSQL does not run on this runner"
+            exit 1
+          fi
+          if [[ "$version" != *18.6* ]]; then
+            echo "::error::initdb reports '$version', expected PostgreSQL 18.6"
+            exit 1
+          fi
+          # The server loads more libraries than initdb.
+          if ldd "$install_dir/bin/postgres" | grep -q 'not found'; then
+            echo "::error::shared library missing for the prefetched PostgreSQL server"
+            ldd "$install_dir/bin/postgres"
+            exit 1
+          fi
+      - name: console_pg_fixture unit tests
+        run: python3 -B crates/ontoforge/tests/data/test_console_pg_fixture.py -v
+      # A green run must not mean "nothing ran" (RESEARCH Pitfall 8). Every driver case is
+      # #[ignore]d, and the store cases exist only with `embedded-pg`, so each target is built and
+      # listed first. This is also where the job compiles, which leaves the drivers' own builds
+      # nothing to do.
+      - name: Ignored tests are actually there
+        shell: bash
+        run: |
+          set -euo pipefail
+          targets=(
+            "console_login_activation -p ontoforge --test console_login_activation"
+            "console_discovery_tls_cases -p ontoforge-auth --lib"
+            "console_discovery_configured_tls -p ontoforge-auth --test console_discovery_configured_tls"
+            "console_token_post_loopback -p ontoforge-auth --test console_token_post_loopback"
+            "console_jwks_loopback -p ontoforge-auth --test console_jwks_loopback"
+            "console_login_loopback -p ontoforge-server --test console_login_loopback"
+            "console_login_http_composition -p ontoforge-server --test console_login_http_composition"
+            "browser_sessions -p ontoforge-storage --features embedded-pg --test browser_sessions"
+            "storage_lib -p ontoforge-storage --lib --features embedded-pg"
+            "upgrade_populated -p ontoforge-storage --features embedded-pg --test upgrade_populated"
+          )
+          for target in "${targets[@]}"; do
+            read -r name arguments <<< "$target"
+            output=$(cargo test $arguments --locked --offline -- --ignored --list)
+            count=$(printf '%s\n' "$output" | awk '/: test$/ { n++ } END { print n+0 }')
+            echo "$name: $count ignored tests discovered at ${GITHUB_SHA}"
+            if [ "$count" -eq 0 ]; then echo "::error::$name discovered zero ignored tests"; exit 1; fi
+          done
+      # One driver mode per step and per log, so that a failure names the mode. The exit code alone
+      # is not enough: a driver prints its last line only after its cases and the removal of its
+      # temporary keys both succeeded, so that line is asserted in the log as well.
+      - name: Console login driver, default mode (SQLite)
+        shell: bash
+        run: |
+          set -euo pipefail
+          log=target/phase13-console/console-login-default.log
+          python3 -B crates/ontoforge/tests/data/console_login_production.py | tee "$log"
+          grep -Fqx '2 console login production cases passed; temporary keys removed.' "$log"
+      # The parity and rotation modes create their throwaway cluster from the prefetched 18.6.1, the
+      # release the browser-session store suites pin (=18.6.1), so one PostgreSQL serves the whole
+      # job. The PostgreSQL of the runner image is not used anywhere in this job, so an image update
+      # cannot change the evidence.
+      - name: Console login driver, --parity (SQLite, then a throwaway PostgreSQL cluster)
+        shell: bash
+        run: |
+          set -euo pipefail
+          log=target/phase13-console/console-login-parity.log
+          pg_bin="$HOME/.theseus/postgresql/18.6.1/bin"
+          python3 -B crates/ontoforge/tests/data/console_login_production.py \
+            --parity "$pg_bin" | tee "$log"
+          grep -Fqx 'S-25 parity passed on SQLite and PostgreSQL; temporary fixtures removed.' "$log"
+      - name: Console login driver, --rotation-pg (a throwaway PostgreSQL cluster)
+        shell: bash
+        run: |
+          set -euo pipefail
+          log=target/phase13-console/console-login-rotation-pg.log
+          pg_bin="$HOME/.theseus/postgresql/18.6.1/bin"
+          python3 -B crates/ontoforge/tests/data/console_login_production.py \
+            --rotation-pg "$pg_bin" | tee "$log"
+          grep -Fqx 'P-11 rotation passed on PostgreSQL; temporary fixtures removed.' "$log"
+      # Each store test starts, uses and stops its own 18.6.1 cluster of the prefetched server.
+      # Serial, as in the local evidence: several cases depend on lock-wait timing, and the burn-in
+      # window has to run them under the condition the evidence was produced in.
+      - name: Browser session store on PostgreSQL (browser_sessions)
+        shell: bash
+        run: |
+          set -euo pipefail
+          output=$(cargo test -p ontoforge-storage --features embedded-pg --locked --offline \
+            --test browser_sessions -- --ignored --list)
+          count=$(printf '%s\n' "$output" | awk '/: test$/ { n++ } END { print n+0 }')
+          echo "browser_sessions: $count ignored tests discovered"
+          if [ "$count" -eq 0 ]; then echo "::error::browser_sessions discovered zero ignored tests"; exit 1; fi
+          cargo test -p ontoforge-storage --features embedded-pg --locked --offline \
+            --test browser_sessions -- --ignored --test-threads=1
+      # Today the ignored unit tests of the library are the three PostgreSQL cases under
+      # issuance_atomicity_tests::pg.
+      - name: Browser session store unit tests on PostgreSQL (library)
+        shell: bash
+        run: |
+          set -euo pipefail
+          output=$(cargo test -p ontoforge-storage --features embedded-pg --locked --offline \
+            --lib -- --ignored --list)
+          count=$(printf '%s\n' "$output" | awk '/: test$/ { n++ } END { print n+0 }')
+          echo "ontoforge-storage lib: $count ignored tests discovered"
+          if [ "$count" -eq 0 ]; then echo "::error::ontoforge-storage lib discovered zero ignored tests"; exit 1; fi
+          cargo test -p ontoforge-storage --features embedded-pg --locked --offline \
+            --lib -- --ignored --test-threads=1
+      # A store that already holds a user row, upgraded from an older version, keeps that row, and
+      # the sessions table is empty afterwards.
+      - name: Store upgrade of a populated store on PostgreSQL (upgrade_populated)
+        shell: bash
+        run: |
+          set -euo pipefail
+          output=$(cargo test -p ontoforge-storage --features embedded-pg --locked --offline \
+            --test upgrade_populated -- --ignored --list)
+          count=$(printf '%s\n' "$output" | awk '/: test$/ { n++ } END { print n+0 }')
+          echo "upgrade_populated: $count ignored tests discovered"
+          if [ "$count" -eq 0 ]; then echo "::error::upgrade_populated discovered zero ignored tests"; exit 1; fi
+          cargo test -p ontoforge-storage --features embedded-pg --locked --offline \
+            --test upgrade_populated -- --ignored --test-threads=1
+      # The authentication-layer loopback TLS drivers, each run the way its docstring says to.
+      - name: Loopback TLS discovery and configured CA (console_discovery_tls.py)
+        shell: bash
+        run: |
+          set -euo pipefail
+          log=target/phase13-console/auth-console-discovery-tls.log
+          python3 -B crates/ontoforge-auth/tests/data/console_discovery_tls.py | tee "$log"
+          grep -Fqx \
+            '14 loopback TLS cases and fixture observations passed; temporary keys removed.' "$log"
+      - name: Loopback TLS token POST (console_token_post_loopback.py)
+        shell: bash
+        run: |
+          set -euo pipefail
+          log=target/phase13-console/auth-console-token-post-loopback.log
+          python3 -B crates/ontoforge-auth/tests/data/console_token_post_loopback.py | tee "$log"
+          grep -Fqx '6 loopback token TLS cases passed; temporary keys removed.' "$log"
+      # One case waits for a real 30 s key refresh interval on the Rust side.
+      - name: Loopback TLS JWKS (console_jwks_loopback.py)
+        shell: bash
+        run: |
+          set -euo pipefail
+          log=target/phase13-console/auth-console-jwks-loopback.log
+          python3 -B crates/ontoforge-auth/tests/data/console_jwks_loopback.py | tee "$log"
+          grep -Fqx '4 loopback JWKS TLS cases passed; temporary keys removed.' "$log"
+      # The two server-crate drivers: SQLite plus loopback TLS, no PostgreSQL.
+      - name: Loopback TLS console login runtime (console_login_loopback.py)
+        shell: bash
+        run: |
+          set -euo pipefail
+          log=target/phase13-console/server-console-login-loopback.log
+          python3 -B crates/ontoforge-server/tests/data/console_login_loopback.py | tee "$log"
+          grep -Fqx '1 console login loopback case passed; temporary keys removed.' "$log"
+      - name: Loopback TLS console login HTTP composition (console_login_http_composition.py)
+        shell: bash
+        run: |
+          set -euo pipefail
+          log=target/phase13-console/server-console-login-http-composition.log
+          python3 -B crates/ontoforge-server/tests/data/console_login_http_composition.py | tee "$log"
+          grep -Fqx '1 console login http composition case passed; temporary keys removed.' "$log"
