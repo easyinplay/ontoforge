@@ -4,7 +4,8 @@
     "title": "Ontoforge REST API",
     "description": "Stable platform wire contract for authenticated ontology reads and writes. Unicode descriptions are preserved in UTF-8.",
     "license": {
-      "name": ""
+      "name": "Apache-2.0",
+      "identifier": "Apache-2.0"
     },
     "version": "0.1.0"
   },
