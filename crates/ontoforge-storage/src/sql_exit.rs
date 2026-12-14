@@ -839,3 +839,844 @@ pub(crate) async fn read_definition_in(
     };
     parse_definition(version, ontology_json, physical_json)
 }
+
+// ---------------------------------------------------------------------------
+// Session-only gateway (ADR-0033): REPEATABLE READ on PostgreSQL, IMMEDIATE on
+// SQLite, raw `sqlx::Error` retained until static classification by the caller.
+// These helpers never lose SQLSTATE through `StoreError` first, and they do not
+// change the behavior of `begin_write`/`commit` or their existing callers.
+// ---------------------------------------------------------------------------
+
+const BEGIN_REPEATABLE_READ: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ";
+
+/// Starts a session write transaction. PostgreSQL uses
+/// `BEGIN ISOLATION LEVEL REPEATABLE READ`; SQLite uses `BEGIN IMMEDIATE`.
+///
+/// # Errors
+/// The raw `sqlx::Error`; SQLSTATE classification stays with the caller.
+pub(crate) async fn begin_session_write(db: &Db) -> Result<WriteTx<'_>, sqlx::Error> {
+    match db {
+        Db::Sqlite(pool) => pool.begin_with(BEGIN_IMMEDIATE).await.map(WriteTx::Sqlite),
+        Db::Postgres { pool, schema_edit } => {
+            pool.begin_with(BEGIN_REPEATABLE_READ)
+                .await
+                .map(|tx| WriteTx::Postgres {
+                    tx,
+                    schema_edit: schema_edit.clone(),
+                })
+        }
+    }
+}
+
+/// `SET LOCAL lock_timeout` for a session transaction; no-op on SQLite.
+///
+/// # Errors
+/// The raw `sqlx::Error`.
+pub(crate) async fn set_session_lock_timeout(
+    tx: &mut WriteTx<'_>,
+    ms: u64,
+) -> Result<(), sqlx::Error> {
+    match tx {
+        WriteTx::Sqlite(_) => Ok(()),
+        WriteTx::Postgres { tx, .. } => {
+            sqlx::query(AssertSqlSafe(format!("SET LOCAL lock_timeout = '{ms}ms'")))
+                .execute(&mut **tx)
+                .await
+                .map(|_| ())
+        }
+    }
+}
+
+/// Executes a built `sea-query` statement inside a session transaction and
+/// returns the affected row count.
+///
+/// # Errors
+/// The raw `sqlx::Error`.
+pub(crate) async fn execute_session(
+    tx: &mut WriteTx<'_>,
+    built: Built,
+) -> Result<u64, sqlx::Error> {
+    let (sql, values) = built;
+    match tx {
+        WriteTx::Sqlite(t) => sqlx::query_with::<sqlx::Sqlite, _>(AssertSqlSafe(sql), values)
+            .execute(&mut **t)
+            .await
+            .map(|r| r.rows_affected()),
+        WriteTx::Postgres { tx, .. } => {
+            sqlx::query_with::<sqlx::Postgres, _>(AssertSqlSafe(sql), values)
+                .execute(&mut **tx)
+                .await
+                .map(|r| r.rows_affected())
+        }
+    }
+}
+
+/// A bounded `of_browser_session` projection for restore: binary fields are
+/// `Option` because a corrupt/out-of-bounds column projects NULL rather than
+/// an unbounded native payload.
+pub(crate) struct BoundedSessionRow {
+    pub(crate) principal: Option<Vec<u8>>,
+    pub(crate) generation: Option<Vec<u8>>,
+    pub(crate) revision: Option<Vec<u8>>,
+    pub(crate) created_at: Option<i64>,
+    pub(crate) absolute_expires_at: Option<i64>,
+    pub(crate) last_activity_at: Option<i64>,
+    pub(crate) idle_expires_at: Option<i64>,
+    pub(crate) identity_expires_at: Option<i64>,
+    pub(crate) revoked: bool,
+    pub(crate) snapshot: Option<Vec<u8>>,
+}
+
+const SESSION_LOAD_SQLITE: &str = "SELECT \
+ CASE WHEN typeof(principal_id)='blob' AND length(principal_id) BETWEEN 3 AND 8193 \
+      THEN principal_id ELSE NULL END AS principal_id, \
+ CASE WHEN typeof(generation)='blob' AND length(generation)=8 \
+      THEN generation ELSE NULL END AS generation, \
+ CASE WHEN typeof(revision)='blob' AND length(revision)=8 \
+      THEN revision ELSE NULL END AS revision, \
+ CASE WHEN typeof(created_at)='integer' THEN created_at ELSE NULL END AS created_at, \
+ CASE WHEN typeof(absolute_expires_at)='integer' \
+      THEN absolute_expires_at ELSE NULL END AS absolute_expires_at, \
+ CASE WHEN typeof(last_activity_at)='integer' \
+      THEN last_activity_at ELSE NULL END AS last_activity_at, \
+ CASE WHEN typeof(idle_expires_at)='integer' \
+      THEN idle_expires_at ELSE NULL END AS idle_expires_at, \
+ CASE WHEN typeof(identity_expires_at)='integer' \
+      THEN identity_expires_at ELSE NULL END AS identity_expires_at, \
+ revoked_at IS NOT NULL AS revoked, \
+ CASE WHEN revoked_at IS NULL AND typeof(snapshot)='blob' \
+           AND length(snapshot) BETWEEN 1 AND 262254 \
+      THEN snapshot ELSE NULL END AS snapshot \
+ FROM of_browser_session WHERE session_id_hash=?1 LIMIT 1";
+
+const SESSION_LOAD_PG: &str = "SELECT \
+ CASE WHEN octet_length(principal_id) BETWEEN 3 AND 8193 \
+      THEN principal_id ELSE NULL END AS principal_id, \
+ CASE WHEN octet_length(generation)=8 THEN generation ELSE NULL END AS generation, \
+ CASE WHEN octet_length(revision)=8 THEN revision ELSE NULL END AS revision, \
+ created_at, absolute_expires_at, last_activity_at, idle_expires_at, \
+ identity_expires_at, \
+ revoked_at IS NOT NULL AS revoked, \
+ CASE WHEN revoked_at IS NULL AND octet_length(snapshot) BETWEEN 1 AND 262254 \
+      THEN snapshot ELSE NULL END AS snapshot \
+ FROM of_browser_session WHERE session_id_hash=$1 LIMIT 1 FOR UPDATE";
+
+/// Loads at most one bounded session row for restore/touch. PostgreSQL takes
+/// a `FOR UPDATE` row lock; the SQLite `BEGIN IMMEDIATE` writer reservation
+/// already serializes mutations.
+///
+/// # Errors
+/// The raw `sqlx::Error`; SQLSTATE classification stays with the caller.
+pub(crate) async fn load_session_for_update(
+    tx: &mut WriteTx<'_>,
+    digest: &[u8; 32],
+) -> Result<Option<BoundedSessionRow>, sqlx::Error> {
+    let row = match tx {
+        WriteTx::Sqlite(t) => sqlx::query(AssertSqlSafe(SESSION_LOAD_SQLITE))
+            .bind(digest.as_slice())
+            .fetch_optional(&mut **t)
+            .await?
+            .map(|r| bounded_session_row(&r))
+            .transpose()?,
+        WriteTx::Postgres { tx, .. } => sqlx::query(AssertSqlSafe(SESSION_LOAD_PG))
+            .bind(digest.as_slice())
+            .fetch_optional(&mut **tx)
+            .await?
+            .map(|r| bounded_session_row(&r))
+            .transpose()?,
+    };
+    Ok(row)
+}
+
+/// A bounded `of_browser_session` projection for revocation: only the
+/// guarded-write metadata, never principal, lifetime, snapshot or key data.
+pub(crate) struct RevocationRow {
+    pub(crate) generation: Option<Vec<u8>>,
+    pub(crate) revision: Option<Vec<u8>>,
+    pub(crate) revoked: bool,
+}
+
+const REVOCATION_LOAD_SQLITE: &str = "SELECT \
+ CASE WHEN typeof(generation)='blob' AND length(generation)=8 \
+      THEN generation ELSE NULL END AS generation, \
+ CASE WHEN typeof(revision)='blob' AND length(revision)=8 \
+      THEN revision ELSE NULL END AS revision, \
+ revoked_at IS NOT NULL AS revoked \
+ FROM of_browser_session WHERE session_id_hash=?1 LIMIT 1";
+
+const REVOCATION_LOAD_PG: &str = "SELECT \
+ CASE WHEN octet_length(generation)=8 THEN generation ELSE NULL END AS generation, \
+ CASE WHEN octet_length(revision)=8 THEN revision ELSE NULL END AS revision, \
+ revoked_at IS NOT NULL AS revoked \
+ FROM of_browser_session WHERE session_id_hash=$1 LIMIT 1 FOR UPDATE";
+
+/// Loads at most one bounded revocation-metadata row. PostgreSQL takes a
+/// `FOR UPDATE` row lock; the SQLite `BEGIN IMMEDIATE` writer reservation
+/// already serializes mutations.
+///
+/// # Errors
+/// The raw `sqlx::Error`; SQLSTATE classification stays with the caller.
+pub(crate) async fn load_revocation_for_update(
+    tx: &mut WriteTx<'_>,
+    digest: &[u8; 32],
+) -> Result<Option<RevocationRow>, sqlx::Error> {
+    let row = match tx {
+        WriteTx::Sqlite(t) => sqlx::query(AssertSqlSafe(REVOCATION_LOAD_SQLITE))
+            .bind(digest.as_slice())
+            .fetch_optional(&mut **t)
+            .await?
+            .map(|r| revocation_row(&r))
+            .transpose()?,
+        WriteTx::Postgres { tx, .. } => sqlx::query(AssertSqlSafe(REVOCATION_LOAD_PG))
+            .bind(digest.as_slice())
+            .fetch_optional(&mut **tx)
+            .await?
+            .map(|r| revocation_row(&r))
+            .transpose()?,
+    };
+    Ok(row)
+}
+
+fn revocation_row<R>(r: &R) -> Result<RevocationRow, sqlx::Error>
+where
+    R: sqlx::Row,
+    for<'a> &'a str: sqlx::ColumnIndex<R>,
+    Vec<u8>: sqlx::Type<R::Database> + for<'r> sqlx::Decode<'r, R::Database>,
+    bool: sqlx::Type<R::Database> + for<'r> sqlx::Decode<'r, R::Database>,
+{
+    Ok(RevocationRow {
+        generation: r.try_get("generation")?,
+        revision: r.try_get("revision")?,
+        revoked: r.try_get("revoked")?,
+    })
+}
+
+/// Only the three bounded binary handles travel from a purge candidate query.
+pub(crate) type BoundedPurgeHandle = [Option<Vec<u8>>; 3];
+
+/// Dialect-only CASE projections; malformed/oversized handles become NULL
+/// in the database, before any bytes can be allocated by the driver.
+pub(crate) fn purge_handle_projection(backend: Backend) -> [Expr; 3] {
+    let columns = match backend {
+        Backend::Sqlite => [
+            "CASE WHEN typeof(session_id_hash)='blob' AND length(session_id_hash)=32 THEN session_id_hash ELSE NULL END",
+            "CASE WHEN typeof(generation)='blob' AND length(generation)=8 THEN generation ELSE NULL END",
+            "CASE WHEN typeof(revision)='blob' AND length(revision)=8 THEN revision ELSE NULL END",
+        ],
+        Backend::Postgres => [
+            "CASE WHEN octet_length(session_id_hash)=32 THEN session_id_hash ELSE NULL END",
+            "CASE WHEN octet_length(generation)=8 THEN generation ELSE NULL END",
+            "CASE WHEN octet_length(revision)=8 THEN revision ELSE NULL END",
+        ],
+    };
+    columns.map(Expr::cust)
+}
+
+/// Executes the bounded SELECT built by purge, preserving raw SQLSTATE for
+/// its whole-attempt conflict classification.
+pub(crate) async fn fetch_purge_handles(
+    tx: &mut WriteTx<'_>,
+    built: Built,
+) -> Result<Vec<BoundedPurgeHandle>, sqlx::Error> {
+    let (sql, values) = built;
+    match tx {
+        WriteTx::Sqlite(t) => sqlx::query_with::<sqlx::Sqlite, _>(AssertSqlSafe(sql), values)
+            .fetch_all(&mut **t)
+            .await?
+            .iter()
+            .map(purge_handle_row)
+            .collect(),
+        WriteTx::Postgres { tx, .. } => {
+            sqlx::query_with::<sqlx::Postgres, _>(AssertSqlSafe(sql), values)
+                .fetch_all(&mut **tx)
+                .await?
+                .iter()
+                .map(purge_handle_row)
+                .collect()
+        }
+    }
+}
+
+fn purge_handle_row<R>(row: &R) -> Result<BoundedPurgeHandle, sqlx::Error>
+where
+    R: sqlx::Row,
+    for<'a> &'a str: sqlx::ColumnIndex<R>,
+    Vec<u8>: sqlx::Type<R::Database> + for<'r> sqlx::Decode<'r, R::Database>,
+{
+    Ok([
+        row.try_get("session_id_hash")?,
+        row.try_get("generation")?,
+        row.try_get("revision")?,
+    ])
+}
+
+fn bounded_session_row<R>(r: &R) -> Result<BoundedSessionRow, sqlx::Error>
+where
+    R: sqlx::Row,
+    for<'a> &'a str: sqlx::ColumnIndex<R>,
+    Vec<u8>: sqlx::Type<R::Database> + for<'r> sqlx::Decode<'r, R::Database>,
+    i64: sqlx::Type<R::Database> + for<'r> sqlx::Decode<'r, R::Database>,
+    bool: sqlx::Type<R::Database> + for<'r> sqlx::Decode<'r, R::Database>,
+{
+    Ok(BoundedSessionRow {
+        principal: r.try_get("principal_id")?,
+        generation: r.try_get("generation")?,
+        revision: r.try_get("revision")?,
+        created_at: r.try_get("created_at")?,
+        absolute_expires_at: r.try_get("absolute_expires_at")?,
+        last_activity_at: r.try_get("last_activity_at")?,
+        idle_expires_at: r.try_get("idle_expires_at")?,
+        identity_expires_at: r.try_get("identity_expires_at")?,
+        revoked: r.try_get("revoked")?,
+        snapshot: r.try_get("snapshot")?,
+    })
+}
+
+/// Commits a session transaction. An error here leaves the outcome uncertain:
+/// callers must not treat it as a proven rollback.
+///
+/// # Errors
+/// The raw `sqlx::Error`.
+pub(crate) async fn commit_session(tx: WriteTx<'_>) -> Result<(), sqlx::Error> {
+    match tx {
+        WriteTx::Sqlite(t) => t.commit().await,
+        WriteTx::Postgres { tx, .. } => tx.commit().await,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test-only issuance-fixture gateway (261204-u1i). These statements serve the
+// crate-internal RED tests of `browser_sessions`: fixture writes, row
+// assertions, the concurrent-disable actuation and the scoped lock observer.
+// They exist here because T-03-07 routes every SQL text through this module;
+// none of them is reachable from production code (`cfg(test)`), they take no
+// caller input beyond the fixed test principal shape, and each is a constant.
+// The literal principal `https://issuer.example|sub_test` and the frozen
+// timestamps are fixture constants of the test family, never user data.
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+pub(crate) mod issuance_test_gateway {
+    //! SQL TEXT of every issuance-fixture statement (261204-u1i), held here
+    //! because T-03-07 routes all SQL through this module. Statements that
+    //! touch the principal-account table carry the `{user}` placeholder: the
+    //! literal name never leaves `scope_store` (SCOPE-07/D-03), whose thin
+    //! executors inject it through [`render`]. Every statement is a fixed
+    //! constant of the test family — the literal principal
+    //! `https://issuer.example|sub_test` and the frozen timestamps are fixture
+    //! data, never caller input.
+
+    /// Renders a template by substituting the caller-supplied table token.
+    /// The token is `scope_store::USER_TABLE` at every call site — a fixed
+    /// constant — so the rendered text is constant in practice.
+    pub(crate) fn render(template: &str, user_table: &str) -> String {
+        template.replace("{user}", user_table)
+    }
+
+    // -- SQLite templates ----------------------------------------------------
+
+    pub(crate) const USER_INSERT_SQLITE_ACTIVE: &str = "INSERT INTO {user} \
+         (principal_id, issuer, subject, created_at, last_login_at, disabled_at) \
+         VALUES ('https://issuer.example|sub_test', 'https://issuer.example', 'sub_test', \
+         '2024-01-01T00:00:00.000Z', '2024-01-01T00:00:00.000Z', NULL)";
+
+    pub(crate) const USER_INSERT_SQLITE_DISABLED: &str = "INSERT INTO {user} \
+         (principal_id, issuer, subject, created_at, last_login_at, disabled_at) \
+         VALUES ('https://issuer.example|sub_test', 'https://issuer.example', 'sub_test', \
+         '2024-01-01T00:00:00.000Z', '2024-01-01T00:00:00.000Z', '2024-06-01T00:00:00.000Z')";
+
+    pub(crate) const USER_ROW_SQLITE: &str = "SELECT created_at, last_login_at, disabled_at \
+         FROM {user} WHERE principal_id = 'https://issuer.example|sub_test'";
+
+    pub(crate) const USER_DISABLE_SQLITE: &str = "UPDATE {user} \
+         SET disabled_at = '2024-06-01T00:00:00.000Z' \
+         WHERE principal_id = 'https://issuer.example|sub_test'";
+
+    pub(crate) const SESSION_COUNT_SQLITE: &str = "SELECT COUNT(*) FROM of_browser_session";
+
+    pub(crate) const USER_SUPPRESSOR_DROP: &str = "DROP TRIGGER IF EXISTS ignore_user_insert";
+
+    pub(crate) const USER_SUPPRESSOR_CREATE: &str = "CREATE TRIGGER IF NOT EXISTS \
+         ignore_user_insert BEFORE INSERT ON {user} BEGIN SELECT RAISE(IGNORE); END;";
+
+    pub(crate) const SESSION_SUPPRESSOR_DROP: &str =
+        "DROP TRIGGER IF EXISTS ignore_session_insert_u1i";
+
+    pub(crate) const SESSION_SUPPRESSOR_CREATE: &str = "CREATE TRIGGER IF NOT EXISTS \
+         ignore_session_insert_u1i BEFORE INSERT ON of_browser_session BEGIN SELECT RAISE(IGNORE); END;";
+
+    // -- PostgreSQL templates ------------------------------------------------
+
+    #[cfg(feature = "embedded-pg")]
+    pub(crate) const USER_INSERT_PG_ACTIVE: &str = "INSERT INTO {user} \
+         (principal_id, issuer, subject, created_at, last_login_at, disabled_at) \
+         VALUES ('https://issuer.example|sub_test', 'https://issuer.example', 'sub_test', \
+         CAST('2024-01-01T00:00:00.000Z' AS timestamptz), \
+         CAST('2024-01-01T00:00:00.000Z' AS timestamptz), NULL)";
+
+    #[cfg(feature = "embedded-pg")]
+    pub(crate) const USER_INSERT_PG_DISABLED: &str = "INSERT INTO {user} \
+         (principal_id, issuer, subject, created_at, last_login_at, disabled_at) \
+         VALUES ('https://issuer.example|sub_test', 'https://issuer.example', 'sub_test', \
+         CAST('2024-01-01T00:00:00.000Z' AS timestamptz), \
+         CAST('2024-01-01T00:00:00.000Z' AS timestamptz), \
+         CAST('2024-06-01T00:00:00.000Z' AS timestamptz))";
+
+    #[cfg(feature = "embedded-pg")]
+    pub(crate) const USER_ROW_PG: &str = "SELECT \
+         to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'), \
+         to_char(last_login_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'), \
+         to_char(disabled_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') \
+         FROM {user} WHERE principal_id = 'https://issuer.example|sub_test'";
+
+    #[cfg(feature = "embedded-pg")]
+    pub(crate) const SESSION_COUNT_PG: &str = "SELECT COUNT(*) FROM of_browser_session";
+
+    #[cfg(feature = "embedded-pg")]
+    pub(crate) const USER_SNAPSHOT_PG: &str = "SELECT principal_id FROM {user} \
+         WHERE principal_id = 'https://issuer.example|sub_test'";
+
+    #[cfg(feature = "embedded-pg")]
+    pub(crate) const USER_DISABLE_PG: &str = "UPDATE {user} \
+         SET disabled_at = CAST('2024-06-01T00:00:00.000Z' AS timestamptz) \
+         WHERE principal_id = 'https://issuer.example|sub_test'";
+
+    /// The scoped lock-observer poll: is another backend actively Lock-waiting
+    /// on a statement whose text carries either watched table token? The
+    /// account-table token is the bound parameter `$1`, never interpolated.
+    #[cfg(feature = "embedded-pg")]
+    pub(crate) const OBSERVER_PG: &str = "SELECT EXISTS ( \
+         SELECT 1 FROM pg_stat_activity \
+         WHERE datname=current_database() AND pid<>pg_backend_pid() \
+         AND state='active' AND wait_event_type='Lock' \
+         AND (position($1 in query)>0 OR position('of_browser_session' in query)>0) \
+    )";
+
+    // -- Executors: the only place `AssertSqlSafe` wraps these statements ----
+
+    use sqlx::AssertSqlSafe;
+    #[cfg(feature = "embedded-pg")]
+    use sqlx::PgPool;
+    use sqlx::{Row, SqlitePool};
+
+    /// Executes one fixture statement on SQLite after rendering its table
+    /// token. `affected` is ignored — fixture writes are unconditional.
+    pub(crate) async fn sqlite_exec(pool: &SqlitePool, template: &str, user_table: &str) {
+        sqlx::query(AssertSqlSafe(render(template, user_table)))
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    /// Executes one fixture statement inside an open SQLite transaction.
+    pub(crate) async fn sqlite_exec_in_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        template: &str,
+        user_table: &str,
+    ) {
+        sqlx::query(AssertSqlSafe(render(template, user_table)))
+            .execute(&mut **tx)
+            .await
+            .unwrap();
+    }
+
+    /// `(created_at, last_login_at, disabled_at)` of the fixture principal.
+    pub(crate) async fn sqlite_user_row(
+        pool: &SqlitePool,
+        user_table: &str,
+    ) -> Option<(String, String, Option<String>)> {
+        sqlx::query(AssertSqlSafe(render(USER_ROW_SQLITE, user_table)))
+            .fetch_optional(pool)
+            .await
+            .unwrap()
+            .map(|r| {
+                (
+                    r.get::<String, _>(0),
+                    r.get::<String, _>(1),
+                    r.get::<Option<String>, _>(2),
+                )
+            })
+    }
+
+    /// Count of session rows on SQLite.
+    pub(crate) async fn sqlite_session_count(pool: &SqlitePool) -> i64 {
+        sqlx::query_scalar(AssertSqlSafe(SESSION_COUNT_SQLITE.to_owned()))
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    /// Writes the PostgreSQL fixture row.
+    #[cfg(feature = "embedded-pg")]
+    pub(crate) async fn pg_write_user_row(pool: &PgPool, disabled: bool, user_table: &str) {
+        let template = if disabled {
+            USER_INSERT_PG_DISABLED
+        } else {
+            USER_INSERT_PG_ACTIVE
+        };
+        sqlx::query(AssertSqlSafe(render(template, user_table)))
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    /// `(created_at, last_login_at, disabled_at)` as UTC millisecond text.
+    #[cfg(feature = "embedded-pg")]
+    pub(crate) async fn pg_user_row(
+        pool: &PgPool,
+        user_table: &str,
+    ) -> Option<(String, String, Option<String>)> {
+        sqlx::query(AssertSqlSafe(render(USER_ROW_PG, user_table)))
+            .fetch_optional(pool)
+            .await
+            .unwrap()
+            .map(|r| {
+                (
+                    r.get::<String, _>(0),
+                    r.get::<String, _>(1),
+                    r.get::<Option<String>, _>(2),
+                )
+            })
+    }
+
+    /// Count of session rows on PostgreSQL.
+    #[cfg(feature = "embedded-pg")]
+    pub(crate) async fn pg_session_count(pool: &PgPool) -> i64 {
+        sqlx::query_scalar(AssertSqlSafe(SESSION_COUNT_PG.to_owned()))
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    /// Runs the snapshot-establishing lock-free read inside the operator tx.
+    #[cfg(feature = "embedded-pg")]
+    pub(crate) async fn pg_user_snapshot(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        user_table: &str,
+    ) {
+        sqlx::query(AssertSqlSafe(render(USER_SNAPSHOT_PG, user_table)))
+            .fetch_all(&mut **tx)
+            .await
+            .unwrap();
+    }
+
+    /// Runs the row-locking disable write inside the operator tx.
+    #[cfg(feature = "embedded-pg")]
+    pub(crate) async fn pg_user_disable(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        user_table: &str,
+    ) {
+        sqlx::query(AssertSqlSafe(render(USER_DISABLE_PG, user_table)))
+            .execute(&mut **tx)
+            .await
+            .unwrap();
+    }
+
+    /// One scoped lock-observer poll against the owned ephemeral server.
+    #[cfg(feature = "embedded-pg")]
+    pub(crate) async fn pg_observe_once(pool: &PgPool, user_table: &str) -> bool {
+        sqlx::query_scalar::<_, bool>(AssertSqlSafe(OBSERVER_PG.to_owned()))
+            .bind(user_table)
+            .fetch_one(pool)
+            .await
+            .unwrap_or(false)
+    }
+}
+
+#[cfg(all(test, feature = "embedded-pg"))]
+mod session_rr_tests {
+    //! Internal adapter conformance (Spec "one INTERNAL SQL-exit adapter
+    //! conformance test"): `begin_session_write` really is REPEATABLE READ on
+    //! PostgreSQL, while the unchanged `begin_write` stays READ COMMITTED.
+    //! Not an authentication test; uses a local embedded fixture only.
+
+    use postgresql_embedded::{PostgreSQL, Settings, VersionReq};
+
+    use super::*;
+
+    async fn embedded_pg() -> (PostgreSQL, PgPool) {
+        let settings = Settings {
+            version: VersionReq::parse("=18.6.1").unwrap(),
+            timeout: Some(std::time::Duration::from_secs(180)),
+            ..Settings::default()
+        };
+        let mut pg = PostgreSQL::new(settings);
+        // An exact version makes the install path deterministic; refuse to let
+        // setup fall through to a download when the cache is absent.
+        let install_dir = pg.settings().installation_dir.clone();
+        let bin = install_dir.join("bin");
+        assert!(
+            ["postgres", "postgres.exe"]
+                .iter()
+                .any(|n| bin.join(n).is_file()),
+            "cached PostgreSQL binaries are missing under {}; setup is not \
+             allowed to download",
+            install_dir.display()
+        );
+        pg.setup().await.expect("embedded pg setup");
+        pg.start().await.expect("embedded pg start");
+        let pool = PgPool::connect(&pg.settings().url("postgres"))
+            .await
+            .expect("pool");
+        (pg, pool)
+    }
+
+    #[tokio::test]
+    async fn session_write_is_repeatable_read_and_begin_write_is_not() {
+        let (_pg, pool) = embedded_pg().await;
+        sqlx::query(
+            "CREATE TABLE of_session_rr_probe (id BIGINT PRIMARY KEY, value BIGINT NOT NULL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO of_session_rr_probe VALUES (1, 0)")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let db = Db::Postgres {
+            pool: pool.clone(),
+            schema_edit: "public".to_owned(),
+        };
+        let mut tx = begin_session_write(&db).await.unwrap();
+        let WriteTx::Postgres { tx: ptx, .. } = &mut tx else {
+            panic!("postgres tx")
+        };
+        let iso: String = sqlx::query_scalar("SHOW transaction_isolation")
+            .fetch_one(&mut **ptx)
+            .await
+            .unwrap();
+        assert_eq!(iso, "repeatable read");
+        let first: i64 = sqlx::query_scalar("SELECT value FROM of_session_rr_probe WHERE id=1")
+            .fetch_one(&mut **ptx)
+            .await
+            .unwrap();
+        assert_eq!(first, 0);
+        // Another connection commits a change under the first tx's snapshot.
+        sqlx::query("UPDATE of_session_rr_probe SET value=1 WHERE id=1")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let again: i64 = sqlx::query_scalar("SELECT value FROM of_session_rr_probe WHERE id=1")
+            .fetch_one(&mut **ptx)
+            .await
+            .unwrap();
+        assert_eq!(again, 0, "repeatable read keeps the tx snapshot");
+        commit_session(tx).await.unwrap();
+
+        // Control: the unchanged begin_write remains READ COMMITTED.
+        let mut control = begin_write(&db).await.unwrap();
+        let WriteTx::Postgres { tx: ctx2, .. } = &mut control else {
+            panic!("postgres tx")
+        };
+        let iso2: String = sqlx::query_scalar("SHOW transaction_isolation")
+            .fetch_one(&mut **ctx2)
+            .await
+            .unwrap();
+        assert_eq!(iso2, "read committed");
+        let seen: i64 = sqlx::query_scalar("SELECT value FROM of_session_rr_probe WHERE id=1")
+            .fetch_one(&mut **ctx2)
+            .await
+            .unwrap();
+        assert_eq!(seen, 1, "read committed sees the committed change");
+        rollback(control).await;
+    }
+}
+
+#[cfg(test)]
+mod session_queue_tests {
+    //! SQLite queue conformance (Spec "bounded decision queue"): with every
+    //! pool permit held, the PUBLIC `restore_and_touch` future is definitively
+    //! Pending before any validation clock read; releasing the permits lets it
+    //! proceed and reject an elapsed old-idle timeline. This tests public
+    //! queueing behaviour only — no production getter or pool hook is added.
+
+    use crate::browser_sessions::{
+        BrowserSessionEvidenceStore, BrowserSessionPolicy, SessionClock, SessionClockError,
+        SessionStoreError,
+    };
+    use crate::store::{BackendSettings, EditStore, StoreSettings};
+    use ontoforge_auth::session::SessionTimeline;
+    use ontoforge_auth::session_identity::SessionIdentityEvidence;
+    use ontoforge_auth::session_keys::{SnapshotKey, SnapshotKeyId, SnapshotKeyRing};
+    use ontoforge_auth::session_snapshot::seal_identity_snapshot;
+    use ontoforge_auth::{Principal, PrincipalId};
+    use secrecy::SecretBox;
+    use sqlx::SqlitePool;
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+
+    const COOKIE: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+    // Frozen digest of the domain-tagged cookie above (see the H2 plan).
+    const DIGEST_HEX: &str = "914d183126ca3511538c71952735fd36e4abef409f1fcc272907d1e2dfbc450a";
+    const EPOCH: &str = "test_epoch";
+    const FP: [u8; 32] = [3; 32];
+
+    struct GateClock {
+        now: AtomicI64,
+        reads: AtomicUsize,
+    }
+
+    impl SessionClock for GateClock {
+        fn unix_seconds(&self) -> Result<i64, SessionClockError> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            Ok(self.now.load(Ordering::SeqCst))
+        }
+    }
+
+    fn digest_of_cookie() -> [u8; 32] {
+        let mut out = [0u8; 32];
+        for i in 0..32 {
+            out[i] = u8::from_str_radix(&DIGEST_HEX[2 * i..2 * i + 2], 16).unwrap();
+        }
+        out
+    }
+
+    /// Inserts the externally sealed gen=7/rev=9 fixture (times 1000/87400/
+    /// 1000/1300/1800) via the borrowed internal pool — setup only.
+    async fn insert_fixture(pool: &SqlitePool) {
+        let keys = SnapshotKeyRing::new(
+            Some(SnapshotKeyId::parse("b3h-test-key").unwrap()),
+            vec![SnapshotKey::new(
+                SnapshotKeyId::parse("b3h-test-key").unwrap(),
+                SecretBox::new(Box::new([0x55; 32])),
+            )],
+        )
+        .unwrap();
+        let pid = PrincipalId::new("iss_test", "sub_test");
+        let timeline = SessionTimeline {
+            issued_at: 900,
+            verified_at: 1000,
+            created_at: 1000,
+            last_activity_at: 1000,
+            token_expires_at: 5000,
+            absolute_expires_at: 87_400,
+            idle_expires_at: 1300,
+            revoked_at: None,
+        };
+        let principal = Principal {
+            id: pid.clone(),
+            issuer: "iss_test".to_owned(),
+            subject: "sub_test".to_owned(),
+            groups: std::collections::BTreeSet::default(),
+            attrs: ontoforge_expr::rowpred::Attrs::new(),
+        };
+        let evidence = SessionIdentityEvidence::capture(principal, &timeline, FP, 1000).unwrap();
+        let digest = digest_of_cookie();
+        let ctx = ontoforge_auth::session_crypto::SnapshotContext::new(
+            EPOCH, &digest, &pid, 7, 1000, 87_400, &FP,
+        )
+        .unwrap();
+        let envelope = seal_identity_snapshot(&keys, &ctx, &evidence).unwrap();
+        sqlx::query(
+            "INSERT INTO of_browser_session (session_id_hash, principal_id, generation, \
+             revision, created_at, absolute_expires_at, last_activity_at, idle_expires_at, \
+             identity_expires_at, revoked_at, snapshot) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
+        )
+        .bind(digest.to_vec())
+        .bind(b"iss_test|sub_test".to_vec())
+        .bind([0u8, 0, 0, 0, 0, 0, 0, 7].to_vec())
+        .bind([0u8, 0, 0, 0, 0, 0, 0, 9].to_vec())
+        .bind(1000i64)
+        .bind(87_400i64)
+        .bind(1000i64)
+        .bind(1300i64)
+        .bind(1800i64)
+        .bind(Option::<i64>::None)
+        .bind(envelope.as_bytes().to_vec())
+        .execute(pool)
+        .await
+        .expect("fixture insert");
+    }
+
+    #[tokio::test]
+    async fn sqlite_held_pool_defers_restore_until_permits_release() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = camino::Utf8PathBuf::from_path_buf(dir.path().join("edit.db")).unwrap();
+        let store = EditStore::open(StoreSettings {
+            backend: BackendSettings::Sqlite { path },
+            lock_timeout: std::time::Duration::from_secs(5),
+            probe_timeout: std::time::Duration::from_secs(5),
+            trino_catalog: None,
+        })
+        .await
+        .expect("store");
+        let crate::store::Db::Sqlite(sqlpool) = &store.db else {
+            panic!("sqlite fixture")
+        };
+        insert_fixture(sqlpool).await;
+        // Every permit of the owned pool is leased: any new acquisition waits.
+        let mut held = Vec::new();
+        for _ in 0..sqlpool.options().get_max_connections() {
+            held.push(sqlpool.acquire().await.expect("lease"));
+        }
+        let clock = GateClock {
+            now: AtomicI64::new(1000),
+            reads: AtomicUsize::new(0),
+        };
+        let keys = SnapshotKeyRing::new(
+            Some(SnapshotKeyId::parse("b3h-test-key").unwrap()),
+            vec![SnapshotKey::new(
+                SnapshotKeyId::parse("b3h-test-key").unwrap(),
+                SecretBox::new(Box::new([0x55; 32])),
+            )],
+        )
+        .unwrap();
+        let pol = BrowserSessionPolicy::new(EPOCH, FP, 300, 86_400).unwrap();
+        let view = BrowserSessionEvidenceStore::new(&store, &keys, &pol, &clock);
+        let mut fut = std::pin::pin!(view.restore_and_touch(COOKIE));
+        let waker = futures_util::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(
+            fut.as_mut().poll(&mut cx).is_pending(),
+            "restore must be Pending on the exhausted pool"
+        );
+        assert_eq!(
+            clock.reads.load(Ordering::SeqCst),
+            0,
+            "no validation clock read may precede acquisition"
+        );
+        clock.now.store(1300, Ordering::SeqCst);
+        drop(held);
+        let out = fut.await;
+        assert_eq!(
+            out.unwrap_err(),
+            SessionStoreError::InvalidSession,
+            "old idle reached at 1300 denies after the wait"
+        );
+        let last: i64 = sqlx::query_scalar("SELECT last_activity_at FROM of_browser_session")
+            .fetch_one(sqlpool)
+            .await
+            .unwrap();
+        assert_eq!(last, 1000, "rejected restore leaves the row unchanged");
+    }
+}
+
+/// Adapter SQL-shape protection only; not authentication or allocation proof.
+#[cfg(test)]
+mod purge_projection_tests {
+    use super::*;
+
+    #[test]
+    fn purge_projection_sql_shape() {
+        let sqlite = Query::select()
+            .exprs(purge_handle_projection(Backend::Sqlite))
+            .to_string(SqliteQueryBuilder);
+        assert_eq!(
+            sqlite,
+            "SELECT CASE WHEN typeof(session_id_hash)='blob' AND length(session_id_hash)=32 THEN session_id_hash ELSE NULL END, \
+             CASE WHEN typeof(generation)='blob' AND length(generation)=8 THEN generation ELSE NULL END, \
+             CASE WHEN typeof(revision)='blob' AND length(revision)=8 THEN revision ELSE NULL END"
+        );
+        let postgres = Query::select()
+            .exprs(purge_handle_projection(Backend::Postgres))
+            .to_string(PostgresQueryBuilder);
+        assert_eq!(
+            postgres,
+            "SELECT CASE WHEN octet_length(session_id_hash)=32 THEN session_id_hash ELSE NULL END, \
+             CASE WHEN octet_length(generation)=8 THEN generation ELSE NULL END, \
+             CASE WHEN octet_length(revision)=8 THEN revision ELSE NULL END"
+        );
+    }
+}

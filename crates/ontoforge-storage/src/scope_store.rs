@@ -9,7 +9,7 @@
 //! and bindings, add the indexes the row predicates need, append the audit record.
 //!
 //! Group membership is never stored (D-02). `of_user` keeps the identity of a principal that
-//! authenticated and its last login, nothing else (D-04).
+//! authenticated, its last login and the operator's disabled flag (D-01), nothing else (D-04).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Mutex;
@@ -34,7 +34,11 @@ use crate::store::{EditStore, WriteTx};
 const ROLE_TABLE: &str = "of_role";
 const BINDING_TABLE: &str = "of_role_binding";
 const AUDIT_TABLE: &str = "of_admin_audit";
-const USER_TABLE: &str = "of_user";
+/// The user table's name. `pub(crate)` so the SCOPE-07/D-03 concentration
+/// holds by construction: every other module that must reference the table —
+/// the issuance fixture triggers and the lock observer's query-text scan —
+/// names it through this constant rather than a literal of their own.
+pub(crate) const USER_TABLE: &str = "of_user";
 
 /// The `action` of the audit record an apply appends.
 const APPLY_ACTION: &str = "scope.apply";
@@ -667,7 +671,45 @@ async fn insert_audit(
         .ok_or_else(|| StoreError::Corrupt("the audit record has no sequence number".into()))
 }
 
-async fn login_in(tx: &mut WriteTx<'_>, principal: &Principal) -> Result<(), StoreError> {
+/// The principal's disabled state read in the transaction `tx`: the
+/// `disabled_at` column of `of_user`, present-and-nonnull meaning disabled.
+/// An absent row is NOT disabled — the flag only ever denies (D-01/D-03:
+/// `record_login` has no production caller yet, so rows may not exist).
+///
+/// A plain snapshot read with no lock clause: under the decision's REPEATABLE
+/// READ snapshot it cannot conflict, and a lock on the user row would create
+/// a cross-table lock-ordering surface with zero coherence benefit.
+pub(crate) async fn read_disabled_in(
+    tx: &mut WriteTx<'_>,
+    principal_id: &str,
+) -> Result<bool, StoreError> {
+    let backend = tx.backend();
+    let select = Query::select()
+        .expr(sql_exit::timestamp_text(backend, "disabled_at"))
+        .from(Alias::new(USER_TABLE))
+        .and_where(Expr::col(Alias::new("principal_id")).eq(principal_id))
+        .to_owned();
+    let built = sql_exit::build(&select, tx);
+    let row = sql_exit::fetch_cells(tx, built, &[CellKind::Text]).await?;
+    // The query projects exactly one column: an absent row is `None`, a
+    // present row is one null or text cell. Any other shape is corruption.
+    match row.as_deref() {
+        None | Some([Cell::Null]) => Ok(false),
+        Some([Cell::Text(_)]) => Ok(true),
+        _ => Err(StoreError::Corrupt(
+            "an of_user disabled_at row has the wrong shape".into(),
+        )),
+    }
+}
+
+/// The login-upsert statement of `of_user`, as the built SQL/binding pair of
+/// the transaction's dialect. Shared verbatim by the standalone `record_login`
+/// path and the atomic login-issuance write (261204-u1i): the issuance seam
+/// runs the identical statement inside its session transaction rather than
+/// duplicating its SQL. The conflict update touches ONLY `last_login_at` —
+/// `disabled_at` is never named in either the insert columns or the update,
+/// so an upsert over a disabled row preserves the committed disable.
+pub(crate) fn login_upsert_built(tx: &WriteTx<'_>, principal: &Principal) -> sql_exit::Built {
     let backend = tx.backend();
     let at = now();
     let insert = Query::insert()
@@ -692,7 +734,11 @@ async fn login_in(tx: &mut WriteTx<'_>, principal: &Principal) -> Result<(), Sto
                 .to_owned(),
         )
         .to_owned();
-    let built = sql_exit::build(&insert, tx);
+    sql_exit::build(&insert, tx)
+}
+
+async fn login_in(tx: &mut WriteTx<'_>, principal: &Principal) -> Result<(), StoreError> {
+    let built = login_upsert_built(tx, principal);
     sql_exit::execute_built(tx, built).await.map(|_| ())
 }
 
@@ -742,5 +788,109 @@ impl LoginRecorder {
             return Err(error);
         }
         Ok(true)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test-only user-row fixture gateway (261204-u1i). The crate-internal atomic
+// issuance tests of `browser_sessions` need account-row fixture writes, row
+// assertions and the operator disable actuation. These are one-line shims:
+// the SQL text and its `AssertSqlSafe` execution live in
+// `sql_exit::issuance_test_gateway` (T-03-07), and the table name injected
+// there is this module's `USER_TABLE` — the one place SCOPE-07/D-03 pins it.
+// No SQL text, no table literal and no `AssertSqlSafe` lives here.
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+pub(crate) mod user_fixture_gateway {
+    #[cfg(feature = "embedded-pg")]
+    use sqlx::PgPool;
+    use sqlx::SqlitePool;
+
+    use crate::sql_exit::issuance_test_gateway as gw;
+
+    use super::USER_TABLE;
+
+    /// Writes the SQLite fixture row (`disabled` decides the flag).
+    pub(crate) async fn sqlite_write_user_row(pool: &SqlitePool, disabled: bool) {
+        let template = if disabled {
+            gw::USER_INSERT_SQLITE_DISABLED
+        } else {
+            gw::USER_INSERT_SQLITE_ACTIVE
+        };
+        gw::sqlite_exec(pool, template, USER_TABLE).await;
+    }
+
+    /// `(created_at, last_login_at, disabled_at)` of the fixture principal.
+    pub(crate) async fn sqlite_user_row(
+        pool: &SqlitePool,
+    ) -> Option<(String, String, Option<String>)> {
+        gw::sqlite_user_row(pool, USER_TABLE).await
+    }
+
+    /// The operator disable actuation inside an open SQLite transaction.
+    pub(crate) async fn sqlite_disable_in(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>) {
+        gw::sqlite_exec_in_tx(tx, gw::USER_DISABLE_SQLITE, USER_TABLE).await;
+    }
+
+    /// Creates or drops the account-insert suppression trigger.
+    pub(crate) async fn sqlite_user_suppressor(pool: &SqlitePool, create: bool) {
+        // `IF EXISTS`/`IF NOT EXISTS` makes the pair idempotent; the drop runs
+        // first so a RED panic can never strand the trigger.
+        gw::sqlite_exec(pool, gw::USER_SUPPRESSOR_DROP, USER_TABLE).await;
+        if create {
+            gw::sqlite_exec(pool, gw::USER_SUPPRESSOR_CREATE, USER_TABLE).await;
+        }
+    }
+
+    /// Count of session rows on SQLite.
+    pub(crate) async fn sqlite_session_count(pool: &SqlitePool) -> i64 {
+        gw::sqlite_session_count(pool).await
+    }
+
+    /// Creates or drops the session-insert suppression trigger.
+    pub(crate) async fn sqlite_session_suppressor(pool: &SqlitePool, create: bool) {
+        gw::sqlite_exec(pool, gw::SESSION_SUPPRESSOR_DROP, USER_TABLE).await;
+        if create {
+            // The session suppressor has no `{user}` placeholder; USER_TABLE
+            // is passed for signature uniformity and renders nothing.
+            gw::sqlite_exec(pool, gw::SESSION_SUPPRESSOR_CREATE, USER_TABLE).await;
+        }
+    }
+
+    /// Writes the PostgreSQL fixture row.
+    #[cfg(feature = "embedded-pg")]
+    pub(crate) async fn pg_write_user_row(pool: &PgPool, disabled: bool) {
+        gw::pg_write_user_row(pool, disabled, USER_TABLE).await;
+    }
+
+    /// `(created_at, last_login_at, disabled_at)` as UTC millisecond text.
+    #[cfg(feature = "embedded-pg")]
+    pub(crate) async fn pg_user_row(pool: &PgPool) -> Option<(String, String, Option<String>)> {
+        gw::pg_user_row(pool, USER_TABLE).await
+    }
+
+    /// Count of session rows on PostgreSQL.
+    #[cfg(feature = "embedded-pg")]
+    pub(crate) async fn pg_session_count(pool: &PgPool) -> i64 {
+        gw::pg_session_count(pool).await
+    }
+
+    /// The snapshot-establishing lock-free read inside the operator tx.
+    #[cfg(feature = "embedded-pg")]
+    pub(crate) async fn pg_user_snapshot(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) {
+        gw::pg_user_snapshot(tx, USER_TABLE).await;
+    }
+
+    /// The row-locking disable write inside the operator tx.
+    #[cfg(feature = "embedded-pg")]
+    pub(crate) async fn pg_user_disable(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) {
+        gw::pg_user_disable(tx, USER_TABLE).await;
+    }
+
+    /// One scoped lock-observer poll against the owned ephemeral server.
+    #[cfg(feature = "embedded-pg")]
+    pub(crate) async fn pg_observe_once(pool: &PgPool) -> bool {
+        gw::pg_observe_once(pool, USER_TABLE).await
     }
 }

@@ -94,6 +94,7 @@ async fn first_reload_on_pg_puts_edit_tables_in_edit_schema() {
             "of_def_state",
             "of_def_version",
             "of_admin_audit",
+            "of_browser_session",
             "of_edit_history",
             "of_edit_log",
             "of_edit_log_entry",
