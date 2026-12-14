@@ -7,3 +7,13 @@
 *.db
 .gsd/
 .planning/milestone.lock
+
+# Local scratch trees for agent runs (worker homes, diagnosis copies). Never part of the project.
+/.tmp-*/
+__pycache__/
+*.pyc
+
+# Local mirror of public third-party documentation, kept for reference only; not redistributed.
+/docs/README.md
+/docs/foundry/
+/docs/images/
