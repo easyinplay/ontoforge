@@ -259,12 +259,21 @@ async fn rejected_messages_and_large_body_release_reserved_slots() {
         .send().await.unwrap();
     assert!(invalid_init.status().is_client_error());
     available(&running).await;
-    let rejected = rpc(&running, &session)
-        .bearer_auth("invalid")
-        .json(&json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}))
-        .send()
-        .await
-        .unwrap();
+    let rejected = {
+        // `rpc()` already attaches the valid bearer, and reqwest's `.header()`
+        // appends rather than replaces — so a naive override would send two
+        // Authorization values and read as malformed (400), not one invalid
+        // bearer (401). Build the request first, then replace the header with
+        // `insert` so exactly one invalid bearer goes out.
+        let mut request = rpc(&running, &session)
+            .json(&json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}))
+            .build()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert("authorization", "Bearer invalid".parse().unwrap());
+        running.client.execute(request).await.unwrap()
+    };
     assert_eq!(rejected.status(), StatusCode::UNAUTHORIZED);
     available(&running).await;
     let tools = rpc(&running, &session)

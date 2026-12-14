@@ -407,7 +407,7 @@ pub async fn action<E: Engine + Send + Sync + 'static>(
     body: Body,
 ) -> Response {
     let (ctx, request_id, body) =
-        match body_context(&host, headers, body, &action_name, limits).await {
+        match body_context_mutation(&host, headers, body, &action_name, limits).await {
             Ok(value) => value,
             Err(response) => return response,
         };
@@ -767,7 +767,50 @@ async fn body_context<E: Engine + Send + Sync + 'static>(
     api_name: &str,
     limits: ServerLimits,
 ) -> Result<(crate::context::RequestContext, String, Vec<u8>), Response> {
-    let (ctx, request_id) = context::context_from_headers(host, headers, api_name).await?;
+    body_context_intent(
+        host,
+        headers,
+        body,
+        api_name,
+        limits,
+        context::MutationIntent::Read,
+    )
+    .await
+}
+
+/// Mutation-intent counterpart of [`body_context`], split out so the proof
+/// gate composes its verdict — including the missing-proof/missing-policy
+/// `403 CSRF_MISMATCH` — strictly BEFORE the body is read, size-checked or
+/// parsed. The action route uses this for its whole surface: `validateOnly`
+/// is a mutation intent the gate must classify before any body exists.
+async fn body_context_mutation<E: Engine + Send + Sync + 'static>(
+    host: &ServerHost<E>,
+    headers: axum::http::HeaderMap,
+    body: Body,
+    api_name: &str,
+    limits: ServerLimits,
+) -> Result<(crate::context::RequestContext, String, Vec<u8>), Response> {
+    body_context_intent(
+        host,
+        headers,
+        body,
+        api_name,
+        limits,
+        context::MutationIntent::Mutation,
+    )
+    .await
+}
+
+async fn body_context_intent<E: Engine + Send + Sync + 'static>(
+    host: &ServerHost<E>,
+    headers: axum::http::HeaderMap,
+    body: Body,
+    api_name: &str,
+    limits: ServerLimits,
+    intent: context::MutationIntent,
+) -> Result<(crate::context::RequestContext, String, Vec<u8>), Response> {
+    let (ctx, request_id) =
+        context::context_from_headers_intent(host, headers, api_name, intent).await?;
     let body = to_bytes(body, limits.max_body_bytes)
         .await
         .map_err(|_| {
