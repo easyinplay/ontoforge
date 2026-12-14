@@ -29,10 +29,11 @@ thiserror.workspace = true
 camino.workspace = true
 chrono.workspace = true
 ulid.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["macros"] }
 indexmap.workspace = true
 heck.workspace = true
 secrecy.workspace = true
+getrandom.workspace = true
 csv.workspace = true
 sha2 = "0.10.9"
 futures-util.workspace = true

@@ -45,6 +45,7 @@ ontoforge-query = { path = "../ontoforge-query" }
 # dependency set (D-01). `axum` is already pinned by the workspace.
 axum.workspace = true
 insta.workspace = true
+jsonwebtoken = { workspace = true, features = ["use_pem"] }
 tempfile.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
