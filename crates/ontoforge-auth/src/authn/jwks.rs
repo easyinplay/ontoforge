@@ -19,13 +19,12 @@ use std::collections::HashMap;
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
-use jsonwebtoken::jwk::{Jwk, PublicKeyUse};
 use jsonwebtoken::{Algorithm, DecodingKey};
 use reqwest::Url;
 use reqwest::header::CACHE_CONTROL;
-use serde_json::Value;
 
 use super::AuthnError;
+use super::signing_keys::{BoundKey, SigningAlgorithms, SigningKeySet};
 
 /// Most unknown `kid`s remembered at once.
 const MAX_NEGATIVE_ENTRIES: usize = 256;
@@ -39,7 +38,7 @@ pub struct JwksPolicy {
     pub max_ttl: Duration,
     /// Smallest gap between two fetch attempts.
     pub min_refresh: Duration,
-    /// Keys older than this are no longer used even when the identity provider is down.
+    /// Maximum age for stale fallback; fresh keys remain usable until their TTL expires.
     pub max_stale: Duration,
     pub max_body_bytes: usize,
     pub timeout: Duration,
@@ -74,16 +73,9 @@ impl Clock for SystemClock {
     }
 }
 
-#[derive(Clone)]
-struct CachedKey {
-    key: Arc<DecodingKey>,
-    /// The `alg` the key set declares for this key, when it does.
-    alg: Option<Algorithm>,
-}
-
 #[derive(Default)]
 struct CacheState {
-    keys: HashMap<String, CachedKey>,
+    keys: SigningKeySet,
     /// When the current key set was fetched; `None` before the first success.
     fetched_at: Option<Instant>,
     expires_at: Option<Instant>,
@@ -95,7 +87,7 @@ struct CacheState {
 
 /// What to do for one lookup.
 enum Decision {
-    Use(CachedKey),
+    Use(BoundKey),
     Unknown,
     Unavailable(&'static str),
     Fetch,
@@ -109,13 +101,19 @@ pub struct JwksCache {
     /// Held while a fetch is in flight; waiters re-check the cache after getting it.
     flight: tokio::sync::Mutex<()>,
     policy: JwksPolicy,
+    algorithms: SigningAlgorithms,
     clock: Arc<dyn Clock>,
 }
 
 impl JwksCache {
     #[must_use]
-    pub fn new(uri: Url, client: reqwest::Client, policy: JwksPolicy) -> Self {
-        Self::with_clock(uri, client, policy, Arc::new(SystemClock))
+    pub fn new(
+        uri: Url,
+        client: reqwest::Client,
+        policy: JwksPolicy,
+        algorithms: SigningAlgorithms,
+    ) -> Self {
+        Self::with_clock(uri, client, policy, algorithms, Arc::new(SystemClock))
     }
 
     #[must_use]
@@ -123,6 +121,7 @@ impl JwksCache {
         uri: Url,
         client: reqwest::Client,
         policy: JwksPolicy,
+        algorithms: SigningAlgorithms,
         clock: Arc<dyn Clock>,
     ) -> Self {
         Self {
@@ -131,20 +130,29 @@ impl JwksCache {
             state: RwLock::new(CacheState::default()),
             flight: tokio::sync::Mutex::new(()),
             policy,
+            algorithms,
             clock,
         }
     }
 
     /// The verification key for `kid`, usable with `alg`.
     pub async fn key(&self, kid: &str, alg: Algorithm) -> Result<Arc<DecodingKey>, AuthnError> {
+        if !self.algorithms.contains(alg) {
+            return Err(AuthnError::UnknownKey);
+        }
         let found = match self.decide(kid) {
             Decision::Fetch => self.fetch_once(kid).await?,
             other => resolve(other)?,
         };
-        usable(&found, alg)
+        found.key(alg).ok_or(AuthnError::UnknownKey)
     }
 
-    async fn fetch_once(&self, kid: &str) -> Result<CachedKey, AuthnError> {
+    #[cfg(test)]
+    pub(crate) fn uri_for_test(&self) -> &Url {
+        &self.uri
+    }
+
+    async fn fetch_once(&self, kid: &str) -> Result<BoundKey, AuthnError> {
         let _flight = self.flight.lock().await;
         // Another caller may have fetched while this one waited.
         let decision = self.decide(kid);
@@ -162,7 +170,7 @@ impl JwksCache {
                 state.fetched_at = Some(now);
                 state.expires_at = Some(now + ttl);
                 state.negative.clear();
-                let found = state.keys.get(kid).cloned();
+                let found = state.keys.bound(kid).cloned();
                 if found.is_none() {
                     self.remember_unknown(&mut state, kid, now);
                 }
@@ -174,7 +182,7 @@ impl JwksCache {
                     .fetched_at
                     .filter(|at| now.saturating_duration_since(*at) < self.policy.max_stale);
                 match young {
-                    Some(_) => state.keys.get(kid).cloned().ok_or(AuthnError::UnknownKey),
+                    Some(_) => state.keys.bound(kid).cloned().ok_or(AuthnError::UnknownKey),
                     None => Err(AuthnError::JwksUnavailable(reason.to_owned())),
                 }
             }
@@ -198,7 +206,7 @@ impl JwksCache {
         };
         let fresh = state.expires_at.is_some_and(|at| now < at);
         let young = now.saturating_duration_since(fetched_at) < self.policy.max_stale;
-        let known = state.keys.get(kid).cloned();
+        let known = state.keys.bound(kid).cloned();
         if fresh {
             return match known {
                 Some(key) => Decision::Use(key),
@@ -232,15 +240,13 @@ impl JwksCache {
 
     /// One fetch with the total timeout of the policy. The error is a fixed text that
     /// names neither the URL nor anything from the response.
-    async fn fetch(&self) -> Result<(HashMap<String, CachedKey>, Duration), &'static str> {
+    async fn fetch(&self) -> Result<(SigningKeySet, Duration), &'static str> {
         tokio::time::timeout(self.policy.timeout, self.fetch_unbounded())
             .await
             .unwrap_or(Err("the key set request timed out"))
     }
 
-    async fn fetch_unbounded(
-        &self,
-    ) -> Result<(HashMap<String, CachedKey>, Duration), &'static str> {
+    async fn fetch_unbounded(&self) -> Result<(SigningKeySet, Duration), &'static str> {
         let mut response = self
             .client
             .get(self.uri.clone())
@@ -273,7 +279,8 @@ impl JwksCache {
             }
             body.extend_from_slice(&chunk);
         }
-        let keys = parse_key_set(&body).ok_or("the key set response is not a JWKS")?;
+        let keys = SigningKeySet::parse(&body, &self.algorithms, self.policy.max_body_bytes)
+            .map_err(|_| "the key set response is not a JWKS")?;
         Ok((keys, ttl))
     }
 
@@ -287,7 +294,7 @@ impl JwksCache {
     }
 }
 
-fn resolve(decision: Decision) -> Result<CachedKey, AuthnError> {
+fn resolve(decision: Decision) -> Result<BoundKey, AuthnError> {
     match decision {
         Decision::Use(key) => Ok(key),
         Decision::Unknown | Decision::Fetch => Err(AuthnError::UnknownKey),
@@ -309,53 +316,6 @@ fn max_age(header: &str) -> Option<Duration> {
             .ok()
             .map(Duration::from_secs)
     })
-}
-
-/// A key that cannot verify with `alg` is the same as no key: a `kid` of another key type
-/// or a key that declares another algorithm never validates this token.
-fn usable(found: &CachedKey, alg: Algorithm) -> Result<Arc<DecodingKey>, AuthnError> {
-    if found.key.family() != alg.family() || found.alg.is_some_and(|declared| declared != alg) {
-        return Err(AuthnError::UnknownKey);
-    }
-    Ok(Arc::clone(&found.key))
-}
-
-/// Signature keys by `kid`. Keys without a `kid`, meant for encryption, or that cannot be
-/// built are skipped; a `kid` that appears twice is ambiguous and dropped.
-fn parse_key_set(body: &[u8]) -> Option<HashMap<String, CachedKey>> {
-    let document: Value = serde_json::from_slice(body).ok()?;
-    let entries = document.get("keys")?.as_array()?;
-    let mut keys = HashMap::new();
-    let mut ambiguous = Vec::new();
-    for entry in entries {
-        let Ok(jwk) = serde_json::from_value::<Jwk>(entry.clone()) else {
-            continue;
-        };
-        if matches!(&jwk.common.public_key_use, Some(usage) if *usage != PublicKeyUse::Signature) {
-            continue;
-        }
-        let Some(kid) = jwk.common.key_id.clone() else {
-            continue;
-        };
-        let Ok(key) = DecodingKey::try_from(&jwk) else {
-            continue;
-        };
-        let alg = jwk
-            .common
-            .key_algorithm
-            .and_then(|declared| declared.to_string().parse::<Algorithm>().ok());
-        let cached = CachedKey {
-            key: Arc::new(key),
-            alg,
-        };
-        if keys.insert(kid.clone(), cached).is_some() {
-            ambiguous.push(kid);
-        }
-    }
-    for kid in ambiguous {
-        keys.remove(&kid);
-    }
-    Some(keys)
 }
 
 #[cfg(test)]
@@ -382,6 +342,7 @@ mod tests {
             Url::parse("http://127.0.0.1:1/jwks").expect("url"),
             reqwest::Client::new(),
             JwksPolicy::default(),
+            SigningAlgorithms::new(&[Algorithm::RS256]).expect("signing algorithms"),
         );
         assert_eq!(cache.ttl_of(Some("max-age=5")), Duration::from_mins(1));
         assert_eq!(cache.ttl_of(Some("max-age=60")), Duration::from_mins(1));

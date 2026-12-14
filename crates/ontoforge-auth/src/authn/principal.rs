@@ -43,7 +43,11 @@ pub struct Principal {
     pub issuer: String,
     pub subject: String,
     /// Group names from the configured groups claim (D-02). Group membership is never
-    /// stored. With more than one trusted issuer each name is `"{iss}|{group}"`.
+    /// stored on the generic bearer path — the sole planned exception is the
+    /// dedicated, encrypted, bounded browser-session evidence DTO of ADR 0033
+    /// (`session_codec`/`session_snapshot` provide the sealed round-trip;
+    /// storage and login are not yet wired). With more than one trusted issuer each name is
+    /// `"{iss}|{group}"`.
     pub groups: BTreeSet<String>,
     /// Attributes from the claims named in `[auth.principal_attrs]` (D-05). A claim that is
     /// absent leaves the attribute out, which reads as `Null`.
