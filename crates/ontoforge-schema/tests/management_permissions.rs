@@ -2,7 +2,9 @@
 //! ids and its exported JSON schema. Grants/authorization are deliberately NOT
 //! integrated yet — `Role` has no `management` field in this slice.
 
-use ontoforge_schema::ir::{ActionTypeName, ManagementPermission};
+use ontoforge_schema::ir::{
+    ActionTypeName, ManagementGrant, ManagementPermission, ResourceSelector,
+};
 use ontoforge_schema::{ScopeLoadOutput, load_scope_from_memory};
 use serde_json::{Value, json};
 
@@ -124,19 +126,18 @@ fn load(files: &[(&str, &str)]) -> ScopeLoadOutput {
 }
 
 #[test]
-fn staged_vocabulary_does_not_touch_business_roles() {
-    // Minimal role still loads with no management member anywhere.
+fn staged_vocabulary_does_not_touch_business_actions() {
+    // Minimal role still loads with no management member anywhere (S-02, backward compat).
     let out = load(&[("roles.yaml", "kind: Role\napiName: viewer\n")]);
     assert!(out.diagnostics.is_empty(), "{:#?}", out.diagnostics);
     let role = &out.scope.expect("role loads").roles["viewer"];
-    let shape = serde_json::to_value(role).unwrap();
     assert!(
-        shape.get("management").is_none(),
-        "no management field exists in this slice: {shape}"
+        role.management.is_empty(),
+        "management defaults to empty (S-02)"
     );
     assert!(role.actions.is_empty(), "business actions empty by default");
 
-    // A dotted name in business `actions` is rejected by the existing V07 path.
+    // A dotted name in business `actions` is rejected by the existing V07 path (S-01).
     let bad = load(&[(
         "roles.yaml",
         "kind: Role\napiName: viewer\nactions: [source.write]\n",
@@ -147,12 +148,135 @@ fn staged_vocabulary_does_not_touch_business_roles() {
         "expected ONT-V07, got {:#?}",
         bad.diagnostics
     );
+}
 
-    // Unknown `management` member stays rejected (fail closed) until integration.
-    let unknown = load(&[(
+// ---------------------------------------------------------------------------
+// B1-1: typed `Role.management` grants (contract scenarios S-01 / S-02).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn s01_dotted_permission_is_accepted_in_management_but_not_in_actions() {
+    // First half: the typed management field accepts the dotted permission id.
+    let out = load(&[(
         "roles.yaml",
-        "kind: Role\napiName: viewer\nmanagement: [{permission: source.write, resources: [\"*\"]}]\n",
+        "kind: Role\napiName: sourceAdmin\nmanagement:\n  - permission: source.write\n    resources: [\"*\"]\n",
     )]);
-    assert!(unknown.scope.is_none(), "unknown field must fail closed");
-    assert!(!unknown.diagnostics.is_empty());
+    assert!(out.diagnostics.is_empty(), "{:#?}", out.diagnostics);
+    let role = &out.scope.expect("role loads").roles["sourceAdmin"];
+    assert_eq!(
+        role.management,
+        [ManagementGrant {
+            permission: ManagementPermission::SourceWrite,
+            resources: vec![ResourceSelector::All],
+        }]
+    );
+
+    // Second half: the same dotted string inside business `actions` is rejected
+    // by `names.rs` well-formedness (ASCII alphanumeric only, a dot is not).
+    assert!(ActionTypeName::try_from("source.write".to_owned()).is_err());
+    let bad = load(&[(
+        "roles.yaml",
+        "kind: Role\napiName: sourceAdmin\nactions: [source.write]\n",
+    )]);
+    assert!(bad.scope.is_none(), "dotted business action must not load");
+    assert!(
+        bad.diagnostics.iter().any(|d| d.code == "ONT-V07"),
+        "expected ONT-V07, got {:#?}",
+        bad.diagnostics
+    );
+}
+
+#[test]
+fn s02_role_without_management_parses_with_empty_grants() {
+    let out = load(&[("roles.yaml", "kind: Role\napiName: viewer\n")]);
+    assert!(out.diagnostics.is_empty(), "{:#?}", out.diagnostics);
+    assert!(
+        out.scope.expect("role loads").roles["viewer"]
+            .management
+            .is_empty()
+    );
+
+    // Explicitly empty is the same as absent.
+    let out = load(&[(
+        "roles.yaml",
+        "kind: Role\napiName: viewer\nmanagement: []\n",
+    )]);
+    assert!(out.diagnostics.is_empty(), "{:#?}", out.diagnostics);
+    assert!(
+        out.scope.expect("role loads").roles["viewer"]
+            .management
+            .is_empty()
+    );
+}
+
+#[test]
+fn resource_selector_shapes() {
+    // `"*"` is the All selector, nothing else is.
+    let all: ResourceSelector = serde_json::from_str(r#""*""#).expect("`\"*\"` parses");
+    assert_eq!(all, ResourceSelector::All);
+    assert_eq!(serde_json::to_string(&all).unwrap(), r#""*""#);
+
+    let exact: ResourceSelector = serde_json::from_str(r#""source:erp""#).expect("exact parses");
+    assert_eq!(exact, ResourceSelector::Exact("source:erp".to_owned()));
+    assert_eq!(serde_json::to_string(&exact).unwrap(), r#""source:erp""#);
+
+    // No prefix magic: a glob-like string is just an exact key, never a pattern.
+    let glob_like: ResourceSelector = serde_json::from_str(r#""source.*""#).expect("parses");
+    assert_eq!(glob_like, ResourceSelector::Exact("source.*".to_owned()));
+
+    // Non-string shapes are not selectors at all.
+    for bad in ["null", "0", "true", "[\"*\"]", "{\"all\":true}"] {
+        assert!(
+            serde_json::from_str::<ResourceSelector>(bad).is_err(),
+            "must reject {bad}"
+        );
+    }
+}
+
+#[test]
+fn management_grant_roundtrips_through_role_yaml() {
+    let out = load(&[(
+        "roles.yaml",
+        "kind: Role\napiName: ops\nmanagement:\n  - permission: access.scope\n    resources: [\"*\"]\n  - permission: audit.read\n    resources: [audit, \"source:erp\"]\n",
+    )]);
+    assert!(out.diagnostics.is_empty(), "{:#?}", out.diagnostics);
+    let role = &out.scope.expect("role loads").roles["ops"];
+    assert_eq!(
+        role.management,
+        [
+            ManagementGrant {
+                permission: ManagementPermission::AccessScope,
+                resources: vec![ResourceSelector::All],
+            },
+            ManagementGrant {
+                permission: ManagementPermission::AuditRead,
+                resources: vec![
+                    ResourceSelector::Exact("audit".to_owned()),
+                    ResourceSelector::Exact("source:erp".to_owned()),
+                ],
+            },
+        ]
+    );
+
+    // An unregistered permission id is rejected by deserialization.
+    let bad = load(&[(
+        "roles.yaml",
+        "kind: Role\napiName: ops\nmanagement:\n  - permission: source.delete\n    resources: [\"*\"]\n",
+    )]);
+    assert!(bad.scope.is_none(), "unregistered permission must not load");
+    assert!(!bad.diagnostics.is_empty());
+
+    // Unknown fields inside a grant fail closed.
+    let bad = load(&[(
+        "roles.yaml",
+        "kind: Role\napiName: ops\nmanagement:\n  - permission: audit.read\n    resources: [audit]\n    extra: nope\n",
+    )]);
+    assert!(bad.scope.is_none(), "unknown grant field must not load");
+    assert!(!bad.diagnostics.is_empty());
+}
+
+#[test]
+fn resource_selector_json_schema_is_a_plain_string() {
+    let schema = serde_json::to_value(schemars::schema_for!(ResourceSelector)).unwrap();
+    assert_eq!(schema["type"], json!("string"), "{schema}");
 }

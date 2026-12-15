@@ -1470,6 +1470,7 @@ async fn apply_scope(settings: StoreSettings, issuer: &str) {
         sql_levels: Vec::new(),
         l2: ontoforge_schema::ir::L2Grant::default(),
         toolsets: Vec::new(),
+        management: Vec::new(),
     };
     let binding = RoleBinding {
         role: role_name.clone(),

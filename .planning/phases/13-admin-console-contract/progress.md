@@ -1,6 +1,23 @@
 # Phase13 Progress
 
-## Current pointer (2026-12-12)
+## Current pointer (2026-12-14)
+
+Browser session surface **landed and merged** into `main` via PR #17 (merge commit
+`f7a18085`, 14 layered commits `7f5e95f6..72486473`), quick `261212-un3` closed
+(status: complete). Linux CI green as the network-class evidence: `integration`,
+`phase13-console-session` first-run 22/22 steps, `test`/`native` all platforms,
+`phase7/8/9`. Phase 13 stays open; P-14 not accepted.
+
+**Now in progress: B1 management auth foundation** (registry + execution pipeline,
+`Role.management` integration, `of_admin_command` idempotency, `of_admin_audit`
+additive columns, delegation ceilings + lockout), TDD with scenarios S-01..S-07
+authored RED first. This unblocks the open management half of S-16. B1a (typed
+`ManagementPermission` vocabulary) already done. Design research + independent
+second opinion precede implementation. Open alongside: A5 sign-off, P-12
+production operator sign-off, D-03 owner ratification, CI evidence burn-in for
+`phase13-console-session` (needs 10 consecutive green runs over 2 weeks for P-14).
+
+## Superseded pointer (2026-12-12)
 
 Browser login/session surface is delivered behind explicit opt-in through the
 quick track P-00..P-13. Both P-13 review findings are fixed (P13-REMEDIATION.md).

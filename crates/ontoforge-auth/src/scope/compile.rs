@@ -15,8 +15,9 @@ use ontoforge_engine::config::AuthConfig;
 use ontoforge_expr::{PredContext, PredIssue, compile_row_filter};
 use ontoforge_schema::diag::{Diagnostic, SourceLocation, codes, did_you_mean, sort_diagnostics};
 use ontoforge_schema::ir::{
-    ActionTypeName, AttrType, Collation, ObjectType, ObjectTypeName, Ontology, ProfileName,
-    PropertyName, Role, RoleName, ScopeSet, SqlLevel, Subject, Toolset, TypeGrant,
+    ActionTypeName, AttrType, Collation, ManagementPermission, ObjectType, ObjectTypeName,
+    Ontology, ProfileName, PropertyName, ResourceSelector, Role, RoleName, ScopeSet, SqlLevel,
+    Subject, Toolset, TypeGrant,
 };
 use ontoforge_schema::loader::SourceMap;
 use ontoforge_schema::loader::sourcemap::{DefKey, DefKind, Part, Seg};
@@ -64,6 +65,40 @@ pub struct PrincipalScope {
     pub l2_catalogs: BTreeSet<String>,
     pub l2_schemas: BTreeSet<String>,
     pub toolsets: BTreeSet<Toolset>,
+}
+
+/// The effective management grants of one principal: the union of the `management`
+/// entries over every role bound to it (direct user bindings and group bindings
+/// alike, D-02).
+///
+/// A type adjacent to [`PrincipalScope`], not a field of it: `PrincipalScope`
+/// literals are constructed across the workspace, and the management grants are
+/// a pure function of the compiled scope plus the principal — nothing is cached
+/// and no authorization result is ever stored on the business scope. Empty grants
+/// mean no management access at all; there is no implicit admin.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ManagementGrants {
+    selectors: BTreeMap<ManagementPermission, BTreeSet<ResourceSelector>>,
+}
+
+impl ManagementGrants {
+    /// Whether the principal holds `permission` on `resource_key`: some bound role
+    /// grants the permission with a selector that covers the key. Flat lattice —
+    /// `All` covers every key, `Exact(k)` covers exactly `k`, nothing else.
+    #[must_use]
+    pub fn management_allows(&self, permission: ManagementPermission, resource_key: &str) -> bool {
+        self.selectors.get(&permission).is_some_and(|selectors| {
+            selectors
+                .iter()
+                .any(|selector| selector.covers(resource_key))
+        })
+    }
+
+    /// No grants at all.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.selectors.is_empty()
+    }
 }
 
 /// Validates `inputs.scope` against the ontology and compiles it.
@@ -481,6 +516,35 @@ impl CompiledScope {
             .filter_map(|(type_name, list)| merge(&list).map(|merged| (type_name, merged)))
             .collect();
         scope
+    }
+
+    /// The effective management grants of `principal`: the union of the `management`
+    /// entries over every role bound to its id or one of its groups (the same
+    /// resolution [`CompiledScope::for_principal`] applies). A pure function of the
+    /// compiled scope and the principal — no I/O, no caching.
+    #[must_use]
+    pub fn management_for_principal(&self, principal: &Principal) -> ManagementGrants {
+        let holds = |subject: &Subject| match subject {
+            Subject::User(id) => id == principal.id.as_str(),
+            Subject::Group(group) => principal.groups.contains(group),
+        };
+        let mut grants = ManagementGrants::default();
+        for (name, subjects) in &self.bindings {
+            let Some(compiled) = self.roles.get(name) else {
+                continue;
+            };
+            if !subjects.iter().any(&holds) {
+                continue;
+            }
+            for grant in &compiled.role.management {
+                grants
+                    .selectors
+                    .entry(grant.permission)
+                    .or_default()
+                    .extend(grant.resources.iter().cloned());
+            }
+        }
+        grants
     }
 
     /// The properties each object type's row predicates read, over all roles. Types whose

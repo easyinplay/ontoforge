@@ -20,7 +20,8 @@ pub mod lower;
 pub mod merge;
 
 pub use compile::{
-    CompiledRole, CompiledScope, PrincipalScope, ScopeInputs, attr_types, compile_scope,
+    CompiledRole, CompiledScope, ManagementGrants, PrincipalScope, ScopeInputs, attr_types,
+    compile_scope,
 };
 pub use lower::lower;
 pub use merge::{LoweredScope, RoleTypeGrant, RowVisibility, TypeScope, merge};

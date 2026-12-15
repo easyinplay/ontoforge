@@ -29,7 +29,7 @@ pub use binding::{
     SourceBinding, SourceRef,
 };
 pub use link::{Cardinality, LinkEnd, LinkType};
-pub use management::ManagementPermission;
+pub use management::{ManagementGrant, ManagementPermission, ResourceSelector};
 pub use manifest::Manifest;
 pub use names::{
     ActionTypeName, LinkEndName, LinkTypeName, ObjectTypeName, OntologyName, ParameterName,

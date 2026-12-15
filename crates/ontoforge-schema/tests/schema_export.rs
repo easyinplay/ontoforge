@@ -3,7 +3,7 @@
 use ontoforge_schema::schema_export::{
     definition_schema, manifest_schema, rendered_schemas, scope_schema,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
@@ -536,9 +536,58 @@ subjects: []
         "kind: ObjectType
 apiName: Airport
 ",
+        // An unregistered management permission id is not in the closed enum.
+        "kind: Role
+apiName: ops
+management:
+  - permission: source.delete
+    resources: [\"*\"]
+",
+        // A non-string resource selector is rejected.
+        "kind: Role
+apiName: ops
+management:
+  - permission: audit.read
+    resources: [42]
+",
     ];
     for text in cases {
         let doc: Value = serde_saphyr::from_str(text).expect("the case is valid YAML");
         assert!(!scope.is_valid(&doc), "unexpectedly valid: {text}");
     }
+}
+
+#[test]
+fn management_grants_validate_against_scope_schema() {
+    let scope = validator(&scope_schema());
+    let doc: Value = serde_saphyr::from_str(
+        "kind: Role
+apiName: sourceAdmin
+management:
+  - permission: source.write
+    resources: [\"*\"]
+  - permission: audit.read
+    resources: [audit, \"source:erp\"]
+",
+    )
+    .expect("valid YAML");
+    let errors: Vec<String> = scope
+        .iter_errors(&doc)
+        .map(|e| format!("{e} at {}", e.instance_path()))
+        .collect();
+    assert!(errors.is_empty(), "{errors:#?}");
+
+    // The Role branch of the scope schema knows the management field.
+    let schema = scope_schema();
+    let branches = schema["$defs"]["ScopeDefinition"]["oneOf"]
+        .as_array()
+        .expect("ScopeDefinition is a oneOf");
+    let role = branches
+        .iter()
+        .find(|b| b["properties"]["kind"]["const"] == json!("Role"))
+        .expect("a Role branch");
+    assert!(
+        role["properties"].get("management").is_some(),
+        "Role schema carries `management`: {role}"
+    );
 }

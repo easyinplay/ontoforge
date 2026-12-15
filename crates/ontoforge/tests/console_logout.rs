@@ -171,6 +171,7 @@ fn evidence_scope(user_ids: &[String]) -> ScopeSet {
         sql_levels: Vec::new(),
         l2: L2Grant::default(),
         toolsets: Vec::new(),
+        management: Vec::new(),
     };
     let binding = RoleBinding {
         role: role_name.clone(),

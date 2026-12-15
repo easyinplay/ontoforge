@@ -83,6 +83,14 @@
                 "$ref": "#/$defs/Toolset"
               },
               "default": []
+            },
+            "management": {
+              "description": "Management-plane grants of the admin console control plane: typed\npermissions over control-plane resources. Absent means no management\ngrants at all — there is no implicit admin.",
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/ManagementGrant"
+              },
+              "default": []
             }
           },
           "additionalProperties": false,
@@ -200,6 +208,58 @@
         "full",
         "sql:raw"
       ]
+    },
+    "ManagementGrant": {
+      "description": "One management-plane grant of a role: a typed permission over resources.\n\nDefined here, not in `scope.rs`: the management-plane grammar (permission\nvocabulary, selector shape, grant shape) is one cohesive unit, and `scope.rs`\nonly references it from `Role.management`.",
+      "type": "object",
+      "properties": {
+        "permission": {
+          "description": "The granted management permission.",
+          "$ref": "#/$defs/ManagementPermission"
+        },
+        "resources": {
+          "description": "The resource keys the permission applies to; empty grants nothing.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ResourceSelector"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "permission",
+        "resources"
+      ]
+    },
+    "ManagementPermission": {
+      "description": "A registered management permission, identified on the wire by its dotted id.",
+      "type": "string",
+      "enum": [
+        "ontology.read",
+        "ontology.write",
+        "source.read",
+        "source.write",
+        "source.test",
+        "source.import",
+        "binding.read",
+        "binding.write",
+        "webhook.read",
+        "webhook.write",
+        "webhook.test",
+        "credential.read",
+        "credential.use",
+        "audit.read",
+        "ops.read",
+        "ops.retry",
+        "access.read",
+        "access.scope",
+        "session.revoke",
+        "ownership.manage"
+      ]
+    },
+    "ResourceSelector": {
+      "description": "The literal `*` selects every resource; any other string selects exactly that resource key.",
+      "type": "string"
     },
     "Subject": {
       "description": "Who a role is granted to. Externally tagged so that error paths survive\ndeserialization (ADR-0003).",

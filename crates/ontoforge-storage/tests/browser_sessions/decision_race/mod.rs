@@ -408,6 +408,7 @@ fn race_wide_role_wide() -> Role {
         sql_levels: Vec::new(),
         l2: ontoforge_schema::ir::L2Grant::default(),
         toolsets: Vec::new(),
+        management: Vec::new(),
     }
 }
 
@@ -431,6 +432,7 @@ fn race_wide_role_narrow() -> Role {
         sql_levels: Vec::new(),
         l2: ontoforge_schema::ir::L2Grant::default(),
         toolsets: Vec::new(),
+        management: Vec::new(),
     }
 }
 

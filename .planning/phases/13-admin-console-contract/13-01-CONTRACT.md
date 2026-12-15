@@ -487,21 +487,40 @@ bounded by ceilings:
   force/bypass of policy in the UI**; CLI recovery is likewise an audited action, not a
   policy bypass.
 
-### 5.3 Lockout prevention — settled invariant
+### 5.3 Lockout prevention — CLI break-glass as the guarantee, API narrow guard
 
-The role store cannot know actual IdP group membership, so group bindings **cannot**
-prove non-empty administrator coverage. Settled rule: the apply tx must preserve **at
-least one enabled DIRECT-principal recovery administrator** capable of access
-administration under the current ops ceilings:
+Revised 2026-12-14 (owner decision; supersedes the earlier "hard-block settled
+invariant"). Basis: independent research found no precedent in Kubernetes/AWS for a
+hard last-admin block, and the Vault/Consul proven practice is out-of-band break-glass
+recovery; independent second-opinion analysis concurred and showed a hard block only
+defends one of several loss-of-administration modes, suffers write-skew under READ
+COMMITTED unless serialized, and has complex boundary cases. See
+`13-B1-IMPLEMENTATION-NOTES.md` and `research/b1-mgmt-plane-patterns.md`.
 
-- Administrators reached **only** through group bindings may administer day-to-day but
-  do **not** count as the sole recovery anchor — an empty/unresolvable group cannot be
-  evidence of coverage.
+**The fundamental guarantee is the CLI trust-root, not any database row.** The
+roles-as-code CLI path requires only host access and database credentials — no bearer
+token and no admin identity stored in the database (verified: `crates/ontoforge/src/scope.rs`).
+An operator who can reach the host and the database can always rewrite an `All`-scoped
+recovery administrator through the CLI. That path never goes through the API and cannot
+be removed by any management action.
+
+**A narrow guard on the API path only** — a usability rail against accidents, not a
+security boundary. An API-driven role/binding change is rejected with `ADMIN_LOCKOUT`
+when it would reduce to zero the count of **enabled DIRECT-principal** recovery
+administrators: principals bound directly (not via a group) to a role whose management
+grants cover access administration under the current ops ceilings with selector `All`:
+
+- Administrators reached **only** through group bindings do **not** count as the anchor —
+  group membership is external and cannot be counted reliably inside the transaction.
 - An **empty role** (grants nothing relevant) never counts.
-- Any role/binding change that would invalidate the last direct-principal recovery
-  anchor → `ADMIN_LOCKOUT`, rejected.
-- `admin bootstrap` creates the first such anchor; if all anchors are lost, restoration
-  is the CLI trust-root recovery path (§5.2), never the API.
+- The rejection message must point at the CLI recovery path.
+- The CLI path is **not** subject to this guard — otherwise recovery would deadlock itself.
+
+Because the guard is not a security boundary, no claim is made that direct-DB edits,
+token loss, off-boarding, or IdP-side disabling are prevented; recovery from all of
+these is the same CLI trust-root path (§5.2). Enforcement of the guard re-evaluates the
+actor's authority inside the same transaction as the change (§5.2); the write-skew
+serialization point (`authz_epoch`) is specified in the execution-pipeline notes.
 
 ### 5.4 本地组与外部组 **[NEW capability — product-accepted, not implemented]**
 
@@ -744,7 +763,7 @@ success criteria in 13-01-PLAN.md. All are marked **pending implementation**.
 | S-02 | CON-01 defaults | Role without `management` compiles with empty management grants — no implicit admin. |
 | S-03 | CON-01 least privilege | `viewer`-equivalent own-data business grants never confer any management grant. |
 | S-04 | CON-01 delegation | Delegated permission escalation via self role / group binding rejected in-tx (`DELEGATION_DENIED`) and under an authority-revision race (`AUTHORITY_CHANGED`). |
-| S-05 | CON-01 lockout | Change invalidating the last enabled DIRECT-principal recovery administrator → `ADMIN_LOCKOUT`; group-bound admins and empty roles never count as the anchor. |
+| S-05 | CON-01 lockout | An API change invalidating the last enabled DIRECT-principal recovery administrator → `ADMIN_LOCKOUT`; group-bound admins and empty roles never count as the anchor; the same change through the CLI recovery path is NOT blocked, and the CLI can recover from zero administrators. |
 | S-06 | SC-5 idempotency | Same command identical replay → one durable command/audit + one committed internal effect (`replayed`); changed params → `COMMAND_ID_REUSED`; concurrent identical submissions collapse to one. External effects stay at-least-once. |
 | S-07 | SC-5 CAS | Two `expectedRevision` writers on one resource: one success, one `REVISION_CONFLICT`. |
 | S-08 | CON-02 secrecy | Canary secret absent from all response/error/log/audit output; unauthorized alias not enumerable. |

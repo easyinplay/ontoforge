@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::management::ManagementGrant;
 use super::names::{ActionTypeName, ObjectTypeName, PropertyName, RoleName};
 
 /// What one role may do.
@@ -41,6 +42,11 @@ pub struct Role {
     /// MCP toolsets the role may use (ADR-0019).
     #[serde(default)]
     pub toolsets: Vec<Toolset>,
+    /// Management-plane grants of the admin console control plane: typed
+    /// permissions over control-plane resources. Absent means no management
+    /// grants at all — there is no implicit admin.
+    #[serde(default)]
+    pub management: Vec<ManagementGrant>,
 }
 
 /// Access to one object type: which columns, and which rows.
